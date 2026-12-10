@@ -1,22 +1,29 @@
-$ Sales fact table: one row per product sold or returned.
-FILENAME=SALES, SUFFIX=DUCKDB, REMARKS='Sales transactions', $
+$ Sales fact table: one row per product sold or returned. Each row belongs to an order.
+FILENAME=SALES, SUFFIX=DUCKDB, REMARKS='Sales lines', $
 SEGNAME=SALES, SEGTYPE=S0, $
   FIELDNAME=SALE_ID,    ALIAS=sale_id,    USAGE=I9,      ACTUAL=I4,   TITLE='Sale,ID', $
+  FIELDNAME=ORDER_ID,   ALIAS=order_id,   USAGE=I9,      ACTUAL=I4,   TITLE='Order,ID', $
   FIELDNAME=SALE_DATE,  ALIAS=sale_date,  USAGE=YYMD,    ACTUAL=DATE, TITLE='Sale,Date', $
   FIELDNAME=STORE_ID,   ALIAS=store_id,   USAGE=I4,      ACTUAL=I4,   TITLE='Store,ID', $
-  FIELDNAME=CUST_ID,    ALIAS=cust_id,    USAGE=I6,      ACTUAL=I4,   MISSING=ON,
-    TITLE='Customer,ID', DESCRIPTION='Missing when the buyer did not identify themselves', $
+  FIELDNAME=CUST_ID,    ALIAS=cust_id,    USAGE=I8,      ACTUAL=I4,   MISSING=ON,
+    TITLE='Customer,ID', DESCRIPTION='Missing when the buyer is not identified', $
   FIELDNAME=PROD_ID,    ALIAS=prod_id,    USAGE=I6,      ACTUAL=I4,   TITLE='Product,ID', $
   FIELDNAME=CHANNEL,    ALIAS=channel,    USAGE=A8,      ACTUAL=A8V,  TITLE='Channel',
     DESCRIPTION='STORE, ONLINE or PHONE', $
-  FIELDNAME=QUANTITY,   ALIAS=quantity,   USAGE=I6,      ACTUAL=I4,   TITLE='Quantity',
+  FIELDNAME=QUANTITY,   ALIAS=quantity,   USAGE=I9C,     ACTUAL=I4,   TITLE='Quantity',
     DESCRIPTION='Negative for returns', $
   FIELDNAME=UNIT_PRICE, ALIAS=unit_price, USAGE=P11.2C,  ACTUAL=P6,   TITLE='Unit,Price', $
   FIELDNAME=UNIT_COST,  ALIAS=unit_cost,  USAGE=P11.2C,  ACTUAL=P6,   TITLE='Unit,Cost', $
-  FIELDNAME=DISCOUNT,   ALIAS=discount,   USAGE=P13.2C,  ACTUAL=P7,   TITLE='Discount', $
-  FIELDNAME=AMOUNT,     ALIAS=amount,     USAGE=P13.2CM, ACTUAL=P7,   TITLE='Net,Amount',
+  FIELDNAME=DISCOUNT,   ALIAS=discount,   USAGE=P15.2C,  ACTUAL=P7,   TITLE='Discount', $
+  FIELDNAME=AMOUNT,     ALIAS=amount,     USAGE=P15.2CM, ACTUAL=P7,   TITLE='Net,Amount',
     DESCRIPTION='Quantity times unit price, less the discount', $
-  DEFINE GROSS_AMOUNT/P13.2CM = QUANTITY * UNIT_PRICE;
+  DEFINE SALE_YEAR/YY = SALE_DATE;
+    TITLE='Year', $
+  DEFINE SALE_QUARTER/YYQ = SALE_DATE;
+    TITLE='Quarter', $
+  DEFINE SALE_MONTH/YYM = SALE_DATE;
+    TITLE='Month', $
+  DEFINE GROSS_AMOUNT/P15.2CM = QUANTITY * UNIT_PRICE;
     TITLE='Gross,Amount', $
-  DEFINE MARGIN/P13.2CM = AMOUNT - (QUANTITY * UNIT_COST);
+  DEFINE MARGIN/P15.2CM = AMOUNT - (QUANTITY * UNIT_COST);
     TITLE='Margin', $

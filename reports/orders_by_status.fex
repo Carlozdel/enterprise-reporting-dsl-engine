@@ -1,0 +1,7 @@
+-* How many orders are in each state, and what they are worth. Source: PostgreSQL.
+TABLE FILE ORDERS
+SUM CNT.ORDER_ID AS 'Orders' LINE_COUNT ORDER_TOTAL
+BY ORDER_YEAR
+BY STATUS
+WHERE ORDER_YEAR GE 2024
+END

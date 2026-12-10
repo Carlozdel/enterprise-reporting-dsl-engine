@@ -48,16 +48,16 @@ def test_catalog_matches_the_sandbox(live_catalog: Path) -> None:
             "column store_name is character varying(40), which does not fit in ACTUAL=A30V",
         ),
         (
-            "customers.mas",
+            "orders.mas",
+            "ACTUAL=P7",
             "ACTUAL=P6",
-            "ACTUAL=P5",
-            "column credit_limit is numeric(10,2), which does not fit in ACTUAL=P5 (9 digits)",
+            "column order_total is numeric(12,2), which does not fit in ACTUAL=P6 (11 digits)",
         ),
         (
             "customers.mas",
-            "ACTUAL=A80V, MISSING=ON",
-            "ACTUAL=A80V",
-            "column email can be null, but the field does not have MISSING=ON",
+            "ACTUAL=A10V, MISSING=ON",
+            "ACTUAL=A10V",
+            "column tier can be null, but the field does not have MISSING=ON",
         ),
         (
             "store.acx",
@@ -74,7 +74,7 @@ def test_catalog_matches_the_sandbox(live_catalog: Path) -> None:
         ),
         ("stock.acx", "TABLENAME=stock", "TABLENAME=stocks", "table stocks does not exist"),
         # REST
-        ("vendors.mas", "contact_email", "email", "the API's records have no 'email' (they have:"),
+        ("vendors.mas", "lead_days", "days", "the API's records have no 'days' (they have:"),
         (
             "vendors.mas",
             "USAGE=A60,    ACTUAL=A60V",
@@ -83,8 +83,8 @@ def test_catalog_matches_the_sandbox(live_catalog: Path) -> None:
         ),
         (
             "vendors.mas",
-            "ACTUAL=A80V,   MISSING=ON",
-            "ACTUAL=A80V",
+            "ACTUAL=D8,     MISSING=ON",
+            "ACTUAL=D8",
             "the API returned a null, but the field does not have MISSING=ON",
         ),
         ("vendors.acx", "TABLENAME=vendors", "TABLENAME=suppliers", "/v1/suppliers answered 404"),
@@ -103,7 +103,7 @@ def test_unreachable_source_is_reported_once(live_catalog: Path, sandbox: Sandbo
     replace(live_catalog / "connections.toml", str(sandbox.postgres_port), "1")
     replace(live_catalog / "connections.toml", "warehouse.duckdb", "gone.duckdb")
     problems = live_problems(live_catalog)
-    assert len(problems) == 2  # CUSTOMERS and STORE share a connection
+    assert len(problems) == 2  # three files share PG_CRM
     assert "cannot connect to PG_CRM" in problems[0]
     assert "cannot open DUCK_DW: no file at" in problems[1]
 

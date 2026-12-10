@@ -1,0 +1,13 @@
+-* Vendors and how fast they deliver. Source: REST API.
+TABLE FILE VENDORS
+SUM CNT.VENDOR_ID AS 'Vendors' AVE.LEAD_DAYS AVE.RATING/D5.2 MAX.UPDATED_AT
+BY COUNTRY
+END
+
+-* The two best ratings, with the vendors that have them.
+TABLE FILE VENDORS
+PRINT VENDOR_NAME LEAD_DAYS
+BY HIGHEST 2 RATING
+BY COUNTRY
+WHERE LEAD_DAYS LE 10
+END

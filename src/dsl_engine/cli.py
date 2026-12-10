@@ -1,13 +1,21 @@
-"""The dsl command: inspect and check the metadata catalog."""
+"""The dsl command: run reports, and inspect and check the metadata catalog."""
 
 import argparse
+import os
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 from .catalog import Catalog, CatalogError, Entry, Severity, has_errors, load_catalog
 from .catalog.live import check_sources
 from .catalog.model import Segment
+from .display import print_report
+from .execute import run_plan
+from .language import LanguageError, parse_requests
+from .planner import Plan, ReportErrors, plan_request
+from .sources import SourceError
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -18,14 +26,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _list(catalog)
         if args.command == "show":
             return _show(catalog, args.name)
-        return _check(catalog, args.live)
+        if args.command == "check":
+            return _check(catalog, args.live)
+        return _run(catalog, args.report, args.sql)
     except CatalogError as error:
         print(f"dsl: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\ndsl: stopped", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        # The reader, such as "head", has seen enough. Keep Python from complaining about it.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="dsl", description="Inspect the metadata catalog.")
+    parser = argparse.ArgumentParser(
+        prog="dsl", description="Run reports and inspect the metadata catalog."
+    )
     parser.add_argument(
         "--catalog",
         type=Path,
@@ -34,6 +53,9 @@ def _parser() -> argparse.ArgumentParser:
         help="directory with the .mas and .acx files (default: ./catalog)",
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    run = commands.add_parser("run", help="run the reports in a .fex file")
+    run.add_argument("report", type=Path, metavar="REPORT", help="for example: reports/sales.fex")
+    run.add_argument("--sql", action="store_true", help="show the SQL instead of running it")
     commands.add_parser("list", help="list the master and access files and their status")
     show = commands.add_parser("show", help="show the fields of one file")
     show.add_argument("name", metavar="FILE", help="for example: sales")
@@ -44,6 +66,69 @@ def _parser() -> argparse.ArgumentParser:
         help="also compare with the real tables and APIs (they must be running)",
     )
     return parser
+
+
+def _run(catalog: Catalog, path: Path, show_sql: bool) -> int:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        reason = error.strerror if isinstance(error, OSError) else "it is not UTF-8 text"
+        print(f"dsl: cannot read {path}: {reason}", file=sys.stderr)
+        return 2
+
+    # Check the whole file before running any of it.
+    plans: list[Plan] = []
+    errors: list[LanguageError] = []
+    try:
+        requests = parse_requests(text)
+    except LanguageError as error:
+        requests, errors = [], [error]
+    for request in requests:
+        try:
+            plans.append(plan_request(request, catalog))
+        except ReportErrors as found:
+            errors += found.errors
+    for mistake in errors:
+        print(f"{path}:{mistake.line}: error: {mistake}", file=sys.stderr)
+    if errors:
+        return 1
+    if not plans:
+        print(f"dsl: there is no TABLE FILE request in {path}", file=sys.stderr)
+        return 1
+
+    for number, plan in enumerate(plans):
+        if number:
+            print()
+        if show_sql:
+            print(f"-- {plan.file}: {plan.connection.name} ({plan.connection.type})")
+            print(f"{plan.sql};")
+            continue
+        try:
+            _print_plan(plan)
+        except SourceError as error:
+            sys.stdout.flush()
+            print(f"dsl: {error}", file=sys.stderr)
+            return 1
+    return 0
+
+
+def _print_plan(plan: Plan) -> None:
+    started = time.monotonic()
+    lines = 0
+
+    def counted() -> Iterator[Sequence[Any]]:
+        nonlocal lines
+        for row in run_plan(plan):
+            lines += 1
+            yield row
+
+    for line in print_report(plan.columns, counted()):
+        print(line)
+    sys.stdout.flush()
+    # Not part of the report, so it stays out of the way when the output goes to a file.
+    elapsed = time.monotonic() - started
+    word = "line" if lines == 1 else "lines"
+    print(f"\n{plan.file}: {lines:,} {word}, {elapsed:.2f} s", file=sys.stderr)
 
 
 def _list(catalog: Catalog) -> int:

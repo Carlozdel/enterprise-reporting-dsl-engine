@@ -3,29 +3,24 @@
 Nothing here contacts a data source. See live.py for that.
 """
 
-import re
 from collections.abc import Iterator
 
-from .connections import SUFFIXES, Connection
-from .formats import NUMERIC, Kind
+from ..formats import NUMERIC, Kind
+from ..language import RESERVED, LanguageError
+from .connections import SQL_DIALECTS, SUFFIXES, Connection
+from .fields import Fields
 from .model import Access, AccessSegment, Define, Field, Master, Segment
 from .problems import Problem, Severity
 
-_KEYWORDS = frozenset(
-    "AND AS BETWEEN CONTAINS DECODE DIV ELSE EQ EXCEEDS FROM GE GT IF IN IS LAST LE LIKE LT"
-    " MISSING MOD NE NOT OMITS OR THEN TO".split()
-)
-_QUOTED = re.compile(r"'(?:[^']|'')*'")
-_DECODE_LIST = re.compile(r"\b(DECODE\s+[\w.]+\s*)\([^)]*\)", re.IGNORECASE)
-_NAME_NOT_CALL = re.compile(r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?!\w|\.|\s*\()")
-
 
 def validate_master(master: Master) -> list[Problem]:
+    names = [p for segment in master.segments for p in _check_names(master, segment)]
     return [
         *_check_file(master),
         *_check_segments(master),
-        *(p for segment in master.segments for p in _check_names(master, segment)),
-        *_check_defines(master),
+        *names,
+        # While names are in doubt, expressions that use them would be blamed for it.
+        *([] if names else _check_defines(master)),
     ]
 
 
@@ -126,9 +121,16 @@ def _check_segments(master: Master) -> Iterator[Problem]:
 
 
 def _check_names(master: Master, segment: Segment) -> Iterator[Problem]:
+    named: list[Segment | Field | Define] = [segment, *segment.items]
+    for item in named:
+        if item.name in RESERVED:
+            yield Problem(
+                master.path,
+                item.line,
+                f"{item.name} is a word of the report language, so it cannot be used as a name",
+            )
     first_seen: dict[str, int] = {}
-    items: list[Field | Define] = [*segment.fields, *segment.defines]
-    for item in sorted(items, key=lambda f: f.line):
+    for item in sorted(segment.items, key=lambda i: i.line):
         if item.name in first_seen:
             yield Problem(
                 master.path,
@@ -139,38 +141,17 @@ def _check_names(master: Master, segment: Segment) -> Iterator[Problem]:
 
 
 def _check_defines(master: Master) -> Iterator[Problem]:
-    """Every name in a DEFINE must be a real field, or a DEFINE from further up the file."""
-    available: set[str] = set()
-    for segment in master.segments:
-        for field in segment.fields:
-            available |= {field.name, f"{segment.name}.{field.name}"}
-    all_defines = {d.name for s in master.segments for d in s.defines}
-
+    """Every DEFINE must be a valid expression that gives a value of its declared format."""
+    fields = Fields(master, SQL_DIALECTS.get(SUFFIXES.get(master.suffix, ""), "duckdb"))
     for segment in master.segments:
         for define in segment.defines:
-            for name in referenced_names(define.expression):
-                if name in available:
-                    continue
-                reason = (
-                    "which must be defined before it"
-                    if name in all_defines
-                    else "which is not a field in this file"
-                )
-                yield Problem(
-                    master.path, define.line, f"DEFINE {define.name} uses {name}, {reason}"
-                )
-            available |= {define.name, f"{segment.name}.{define.name}"}
-
-
-def referenced_names(expression: str) -> list[str]:
-    """Field names used in an expression, in order, without repeats.
-
-    This only picks out words; it does not check the expression's grammar.
-    """
-    text = _QUOTED.sub("''", expression)
-    text = _DECODE_LIST.sub(r"\1", text)
-    names = (match[1].upper() for match in _NAME_NOT_CALL.finditer(text))
-    return list(dict.fromkeys(name for name in names if name not in _KEYWORDS))
+            try:
+                fields.value(segment, define)
+            except LanguageError as error:
+                message = str(error)
+                if not message.startswith(f"DEFINE {define.name}"):
+                    message = f"DEFINE {define.name}: {message}"
+                yield Problem(master.path, error.line, message)
 
 
 def _check_keys(access: Access, entry: AccessSegment, segment: Segment) -> Iterator[Problem]:

@@ -11,6 +11,7 @@ from sandbox.company import PROJECT, Sandbox
 from sandbox.postgres import find_binaries
 
 CATALOG = PROJECT / "catalog"
+TEST_SALES = 20_000
 
 
 def _free_port() -> int:
@@ -27,7 +28,7 @@ def sandbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sandbox]:
         pytest.skip("PostgreSQL server programs not found")
     company = Sandbox(tmp_path_factory.mktemp("sandbox"), _free_port(), _free_port())
     try:
-        company.up()
+        company.up(sales=TEST_SALES)
         yield company
     finally:
         company.down()

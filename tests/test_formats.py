@@ -1,6 +1,6 @@
 import pytest
 
-from dsl_engine.catalog.formats import (
+from dsl_engine.formats import (
     FormatError,
     Kind,
     check_compatible,

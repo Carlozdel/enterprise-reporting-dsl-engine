@@ -36,8 +36,10 @@ SEGNAME=STOCK, SEGTYPE=S0, $
 
 The values of a field may also be given by position: `FIELDNAME=SALE_ID, sale_id, I9, I4, $`.
 
-A `DEFINE` may use fields of the file and any `DEFINE` above it. For now the names in an expression
-are checked, but not its grammar or types; that comes with the expression parser.
+A `DEFINE` may use fields of the file and any `DEFINE` above it. What can be written in it is described
+in [Expressions](reports.md#expressions).
+
+Words of the report language, such as `BY`, `SUM` or `TOTAL`, cannot be names of fields or segments.
 
 ### Formats
 
@@ -81,7 +83,7 @@ Kept apart from the access files, so pointing the catalog at other servers means
 | --- | --- |
 | `duckdb`, `sqlite` | `path` |
 | `postgres` | `host`, `dbname`, `user`; optional `port`, `passfile`, `sslmode` |
-| `rest` | `base_url`; optional `records`, the JSON key that holds the list of rows |
+| `rest` | `base_url`; optional `records`, the JSON key that holds the list of rows, and `next`, the key that holds the address of the next page |
 
 Paths are relative to the file. Passwords are not allowed in it: use `passfile`, `~/.pgpass` or the
 `PGPASSWORD` variable.

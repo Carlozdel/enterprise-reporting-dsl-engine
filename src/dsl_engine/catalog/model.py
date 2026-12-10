@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from .formats import Actual, Usage
+from ..formats import Actual, Usage
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,11 @@ class Segment:
     description: str | None = None
     fields: tuple[Field, ...] = ()
     defines: tuple[Define, ...] = ()
+
+    @property
+    def items(self) -> tuple[Field | Define, ...]:
+        """Real and virtual fields."""
+        return (*self.fields, *self.defines)
 
     def field(self, name: str) -> Field | None:
         return next((f for f in self.fields if f.name == name.upper()), None)

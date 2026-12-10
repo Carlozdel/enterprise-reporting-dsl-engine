@@ -1,0 +1,320 @@
+"""The same report must give the same answer whatever database the rows are in.
+
+One small table full of awkward values is put in DuckDB, SQLite, PostgreSQL and an API. Every test
+runs against all four and compares with an answer worked out by hand.
+"""
+
+import sqlite3
+from collections.abc import Callable
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+from pytest_httpserver import HTTPServer
+
+from dsl_engine.catalog import load_catalog
+from dsl_engine.execute import run_plan
+from dsl_engine.language import parse_requests
+from dsl_engine.planner import plan_request
+from sandbox.company import Sandbox
+
+COLUMNS = ("id", "qty", "price", "score", "word", "day", "later", "moment")
+ROWS: list[tuple[Any, ...]] = [
+    (1, 3, "10.50", 1.5, "Apple", "2024-01-31", "2024-02-03", "2024-01-31 08:30:00"),
+    (2, 0, "0.00", 0.0, "apple pie", "2024-02-29", None, "2024-02-29 23:59:59"),
+    (3, None, "7.25", None, None, "2024-08-15", "2024-08-15", "2024-08-15 00:00:00"),
+    (4, -2, "3.33", -2.5, "50% off_x", "2025-12-31", "2026-01-01", "2025-12-31 12:00:00"),
+    (5, 2_000_000_000, "99999999.99", 0.1, "it's", "2023-04-01", None, "2023-04-01 00:00:01"),
+]
+TABLE = """
+CREATE TABLE things (
+    id {int} NOT NULL PRIMARY KEY, qty {int}, price DECIMAL(10,2) NOT NULL, score {double},
+    word VARCHAR(20), day DATE NOT NULL, later DATE, moment TIMESTAMP NOT NULL
+)
+"""
+MASTER = """
+FILENAME=THINGS, SUFFIX={suffix}, $
+SEGNAME=THINGS, SEGTYPE=S0, $
+  FIELDNAME=ID, ALIAS=id, USAGE=I5, ACTUAL=I4, $
+  FIELDNAME=QTY, ALIAS=qty, USAGE=I11, ACTUAL=I4, MISSING=ON, $
+  FIELDNAME=PRICE, ALIAS=price, USAGE=P12.2, ACTUAL=P6, $
+  FIELDNAME=SCORE, ALIAS=score, USAGE=D8.2, ACTUAL=D8, MISSING=ON, $
+  FIELDNAME=WORD, ALIAS=word, USAGE=A20, ACTUAL=A20V, MISSING=ON, $
+  FIELDNAME=DAY, ALIAS=day, USAGE=YYMD, ACTUAL=DATE, $
+  FIELDNAME=LATER, ALIAS=later, USAGE=YYMD, ACTUAL=DATE, MISSING=ON, $
+  FIELDNAME=MOMENT, ALIAS=moment, USAGE=HYYMDS, ACTUAL=HYYMDS, $
+  FIELDNAME=MOMENT_DAY, ALIAS=moment, USAGE=YYMD, ACTUAL=HYYMDS, $
+  FIELDNAME=DAY_MONTH, ALIAS=day, USAGE=YYM, ACTUAL=DATE, $
+{defines}
+"""
+
+Run = Callable[..., list[tuple[Any, ...]]]
+
+
+@pytest.fixture(params=["duckdb", "sqlite", "postgres", "rest"])
+def run(
+    request: pytest.FixtureRequest, tmp_path: Path, sandbox: Sandbox, httpserver: HTTPServer
+) -> Run:
+    """Runs a report on the table, after adding DEFINEs to its master file."""
+    kind = request.param
+    if kind == "duckdb":
+        path = tmp_path / "things.duckdb"
+        with duckdb.connect(str(path)) as duck:
+            duck.execute(TABLE.format(int="INTEGER", double="DOUBLE"))
+            duck.executemany("INSERT INTO things VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ROWS)
+        settings = f'path = "{path}"'
+    elif kind == "sqlite":
+        path = tmp_path / "things.sqlite"
+        lite = sqlite3.connect(path)
+        lite.execute(TABLE.format(int="INTEGER", double="DOUBLE"))
+        lite.executemany("INSERT INTO things VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ROWS)
+        lite.commit()
+        lite.close()
+        settings = f'path = "{path}"'
+    elif kind == "postgres":
+        with sandbox.postgres.connect() as db:
+            db.execute("DROP TABLE IF EXISTS things")
+            db.execute(TABLE.format(int="integer", double="double precision"))
+            marks = ", ".join(["%s"] * len(COLUMNS))
+            with db.cursor() as cursor:
+                cursor.executemany(f"INSERT INTO things VALUES ({marks})", ROWS)
+        settings = (
+            f'host = "127.0.0.1"\nport = {sandbox.postgres_port}\ndbname = "postgres"\n'
+            f'user = "postgres"\npassfile = "{sandbox.postgres.passfile}"'
+        )
+    else:
+        records = [dict(zip(COLUMNS, row, strict=True)) for row in ROWS]
+        pages = {"": (records[:2], "/things?page=2"), "page=2": (records[2:], None)}
+        for query, (rows, following) in pages.items():
+            httpserver.expect_request("/things", query_string=query).respond_with_json(
+                {"rows": rows, "more": following}
+            )
+        settings = f'base_url = "{httpserver.url_for("/")}"\nrecords = "rows"\nnext = "more"'
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "connections.toml").write_text(f'[SOURCE]\ntype = "{kind}"\n{settings}\n')
+    (catalog / "things.acx").write_text(
+        "SEGNAME=THINGS, TABLENAME=things, CONNECTION=SOURCE, KEYS=ID, $\n"
+    )
+
+    def run_report(report: str, defines: str = "") -> list[tuple[Any, ...]]:
+        (catalog / "things.mas").write_text(
+            MASTER.format(suffix=kind.upper(), defines=defines), encoding="utf-8"
+        )
+        loaded = load_catalog(catalog)
+        assert [str(problem) for problem in loaded.problems] == []
+        [parsed] = parse_requests(f"TABLE FILE THINGS {report} END")
+        return list(run_plan(plan_request(parsed, loaded)))
+
+    return run_report
+
+
+def test_print_all(run: Run) -> None:
+    rows = run("PRINT *")
+    assert rows[0] == (
+        1, 3, Decimal("10.50"), 1.5, "Apple", date(2024, 1, 31), date(2024, 2, 3),
+        datetime(2024, 1, 31, 8, 30), date(2024, 1, 31), date(2024, 1, 1),
+    )  # fmt: skip
+    assert [row[0] for row in rows] == [1, 2, 3, 4, 5]
+    assert rows[2][1] is rows[2][3] is rows[2][4] is None
+
+
+@pytest.mark.parametrize(
+    ("definition", "expected"),
+    [
+        # Missing numbers count as 0, and dividing by zero gives 0.
+        ("X/I9 = QTY + 1", [4, 1, 1, -1, 2_000_000_001]),
+        ("X/D12.4 = PRICE / QTY", [3.5, 0, 0, -1.665, 0.049999999995]),
+        # Whole numbers keep their fraction when divided, and lose it when stored as I.
+        ("X/D12.2 = QTY / 2", [1.5, 0, 0, -1, 1_000_000_000]),
+        ("X/I9 = QTY / 2", [1, 0, 0, -1, 1_000_000_000]),
+        ("X/I9 = SCORE", [1, 0, 0, -2, 0]),
+        # 4-byte columns must not overflow.
+        ("X/P20.0 = QTY * 1000", [3000, 0, 0, -2000, 2_000_000_000_000]),
+        ("X/P20.0 = QTY + QTY + QTY", [9, 0, 0, -6, 6_000_000_000]),
+        # Decimals are rounded to their format, halves away from zero.
+        ("X/P9.1 = PRICE - 0.05", ["10.5", "-0.1", "7.2", "3.3", "99999999.9"]),
+        ("X/P9.2 = -PRICE * 2", ["-21.00", "0.00", "-14.50", "-6.66", "-199999999.98"]),
+        ("X/P14.2 = (PRICE - 1) * (2 - 1)", ["9.50", "-1.00", "6.25", "2.33", "99999998.99"]),
+        ("X/P14.2 = PRICE - (1 - 2)", ["11.50", "1.00", "8.25", "4.33", "100000000.99"]),
+        ("X/P9.2 = ID / 200", ["0.01", "0.01", "0.02", "0.02", "0.03"]),
+        ("X/I9 = (PRICE + 1.02) * 100", [1152, 102, 827, 435, 10_000_000_101]),
+        ("X/I9 = ID / 10 * 30", [3, 6, 9, 12, 15]),
+        ("X/P20.0 = 2000000000 * 3 + ID - ID", [6_000_000_000] * 5),
+        # Missing text counts as blank; text is cut to its format.
+        ("X/A3 = WORD", ["App", "app", "", "50%", "it'"]),
+        ("X/A25 = WORD | '!'", ["Apple!", "apple pie!", "!", "50% off_x!", "it's!"]),
+        ("X/A9 = 'a  ' || 'b' | 'c  '", ["abc  "] * 5),
+        # Conditions
+        ("X/A1 = IF QTY GT 0 THEN 'Y' ELSE 'N'", ["Y", "N", "N", "N", "Y"]),
+        ("X/A1 = IF QTY IS MISSING THEN 'Y' ELSE 'N'", ["N", "N", "Y", "N", "N"]),
+        ("X/A1 = IF QTY EQ 0 THEN 'Y' ELSE 'N'", ["N", "Y", "Y", "N", "N"]),
+        (
+            "X/A1 = IF NOT (QTY GT 0 AND PRICE GT 50) THEN 'Y' ELSE 'N'",
+            ["Y", "Y", "Y", "Y", "N"],
+        ),
+        (
+            "X/I2 = IF ID LE 2 THEN 1 ELSE IF ID EQ 3 THEN 2 ELSE 3",
+            [1, 1, 2, 3, 3],
+        ),
+        (
+            "X/P18.4 = IF ID LE 4 THEN QTY * PRICE * PRICE ELSE (ID - 3) * (8.3 - ID)",
+            ["330.7500", "0.0000", "0.0000", "-22.1778", "6.6000"],
+        ),
+        # With MISSING ON, missing only when every field it uses is missing.
+        ("X/I9 MISSING ON = QTY + 1", [4, 1, None, -1, 2_000_000_001]),
+        ("X/D9.2 MISSING ON = QTY + SCORE", [4.5, 0, None, -4.5, 2_000_000_000.1]),
+        ("X/D9.2 MISSING ON = QTY + PRICE", [13.5, 0, 7.25, 1.33, 2_099_999_999.99]),
+        # Dates
+        ("X/YYM = DAY", ["2024-01-01", "2024-02-01", "2024-08-01", "2025-12-01", "2023-04-01"]),
+        ("X/YYQ = DAY", ["2024-01-01", "2024-01-01", "2024-07-01", "2025-10-01", "2023-04-01"]),
+        ("X/YY = DAY", ["2024-01-01", "2024-01-01", "2024-01-01", "2025-01-01", "2023-01-01"]),
+        ("X/YYMD = MOMENT", ["2024-01-31", "2024-02-29", "2024-08-15", "2025-12-31", "2023-04-01"]),
+        (
+            "X/YYMD = DAY + 1",
+            ["2024-02-01", "2024-03-01", "2024-08-16", "2026-01-01", "2023-04-02"],
+        ),
+        (
+            "X/YYMD = DAY - ID",
+            ["2024-01-30", "2024-02-27", "2024-08-12", "2025-12-27", "2023-03-27"],
+        ),
+        # There is no date that could stand for a missing one, so this stays missing.
+        ("X/I5 = LATER - DAY", [3, None, 0, 1, None]),
+        (
+            "X/A1 = IF DAY GE '2024/08/15' THEN 'Y' ELSE 'N'",
+            ["N", "N", "Y", "Y", "N"],
+        ),
+    ],
+)
+def test_define(run: Run, definition: str, expected: list[Any]) -> None:
+    values = [row[0] for row in run("PRINT X", f"DEFINE {definition}; $")]
+    if isinstance(values[0], Decimal):
+        expected = [Decimal(value) for value in expected]
+    elif isinstance(values[0], date):
+        expected = [date.fromisoformat(value) for value in expected]
+    elif any(isinstance(value, float) for value in values):
+        expected = [value if value is None else pytest.approx(value) for value in expected]
+    assert values == expected
+
+
+def test_define_can_use_another(run: Run) -> None:
+    defines = """
+    DEFINE GROSS/P15.2 = PRICE * QTY; $
+    DEFINE HALF/P15.2 = GROSS / 2; $
+    DEFINE BIG/A3 = IF HALF GT 10 THEN 'yes' ELSE 'no'; $
+    """
+    assert run("PRINT HALF BIG WHERE ID LE 2", defines) == [
+        (Decimal("15.75"), "yes"),
+        (Decimal("0.00"), "no"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("QTY GT 0", [1, 5]),
+        ("QTY NE 3", [2, 4, 5]),  # a missing value is neither equal nor different
+        ("QTY IS MISSING", [3]),
+        ("QTY IS-NOT MISSING", [1, 2, 4, 5]),
+        ("ID EQ 1 OR 3 OR 5", [1, 3, 5]),
+        ("ID NE 1 OR 3 OR 5", [2, 4]),
+        ("ID IN (2, 4) AND QTY LT 0", [4]),
+        ("ID NOT IN (2, 4)", [1, 3, 5]),
+        ("ID FROM 2 TO 4", [2, 3, 4]),
+        ("ID NOT-FROM 2 TO 4", [1, 5]),
+        ("ID EQ 1 OR ID GT 3 AND QTY GT 0", [1, 5]),
+        ("(ID EQ 1 OR ID GT 3) AND QTY LT 0", [4]),
+        ("NOT (ID EQ 1 OR ID GT 3)", [2, 3]),
+        ("NOT (ID GT 1 AND ID LT 5)", [1, 5]),
+        ("PRICE * 2 EQ 21", [1]),
+        ("PRICE - 3 - 0.33 EQ 0", [4]),
+        ("WORD EQ 'Apple'", [1]),
+        ("WORD EQ 'it''s'", [5]),
+        ("WORD LIKE 'A%'", [1]),  # capitals matter
+        ("WORD LIKE 'A%' OR 'it%'", [1, 5]),
+        ("WORD NOT LIKE '%pp%'", [4, 5]),
+        ("WORD CONTAINS 'pp'", [1, 2]),
+        ("WORD CONTAINS '%' OR 's'", [4, 5]),  # no wildcards here
+        ("WORD OMITS 'pp'", [4, 5]),
+        ("DAY EQ '2024-02-29'", [2]),
+        ("DAY EQ '2024/02/29'", [2]),
+        ("DAY EQ 20240229", [2]),
+        ("DAY FROM '2024-01-01' TO '2024-12-31'", [1, 2, 3]),
+        ("'2024-08-15' LE DAY", [3, 4]),
+        ("DAY_MONTH EQ '2024/02'", [2]),
+        ("DAY_MONTH EQ '2024-02-10'", [2]),
+        ("MOMENT_DAY EQ '2024-02-29'", [2]),
+        ("MOMENT GE '2024-08-15 00:00:00'", [3, 4]),
+        ("LATER GT DAY", [1, 4]),
+        ("LATER - DAY GE 1", [1, 4]),
+    ],
+)
+def test_where(run: Run, condition: str, expected: list[int]) -> None:
+    assert [row[0] for row in run(f"PRINT ID WHERE {condition}")] == expected
+
+
+def test_sum(run: Run) -> None:
+    [row] = run(
+        "SUM QTY PRICE AVE.QTY AVE.PRICE MIN.DAY MAX.WORD CNT.QTY CNT.DST.DAY_MONTH MAX.SCORE"
+    )
+    assert row == (
+        2_000_000_001,
+        Decimal("100000021.07"),
+        pytest.approx(500_000_000.25),
+        Decimal("20000004.21"),
+        date(2023, 4, 1),
+        "it's",
+        4,
+        5,
+        1.5,
+    )
+
+
+def test_sum_of_nothing_is_no_line(run: Run) -> None:
+    assert run("SUM QTY WHERE ID GT 99") == []
+    assert run("SUM QTY BY WORD WHERE ID GT 99") == []
+
+
+def test_missing_values_sort_first_and_last(run: Run) -> None:
+    assert [row[0] for row in run("PRINT ID BY QTY")] == [None, -2, 0, 3, 2_000_000_000]
+    assert [row[0] for row in run("PRINT ID BY HIGHEST QTY")] == [2_000_000_000, 3, 0, -2, None]
+
+
+def test_group_and_sort(run: Run) -> None:
+    defines = "DEFINE YEAR/YY = DAY; $ \nDEFINE SIGN/A1 = IF QTY GT 0 THEN '+' ELSE '-'; $"
+    assert run("SUM CNT.ID PRICE BY HIGHEST YEAR BY SIGN", defines) == [
+        (date(2025, 1, 1), "-", 1, Decimal("3.33")),
+        (date(2024, 1, 1), "+", 1, Decimal("10.50")),
+        (date(2024, 1, 1), "-", 2, Decimal("7.25")),
+        (date(2023, 1, 1), "+", 1, Decimal("99999999.99")),
+    ]
+
+
+def test_grouping_by_a_constant(run: Run) -> None:
+    # GROUP BY 1 would mean "the first column" to the database.
+    assert run("SUM ID BY ONE", "DEFINE ONE/I1 = 1; $") == [(1, 15)]
+    assert run("SUM ID BY ONE", "DEFINE ONE/A3 = 'all'; $") == [("all", 15)]
+
+
+def test_limits_on_groups(run: Run) -> None:
+    defines = "DEFINE YEAR/YY = DAY; $"
+    # Two different years, with all their rows; ties are in key order.
+    assert [row[1] for row in run("PRINT ID BY HIGHEST 2 YEAR", defines)] == [4, 1, 2, 3]
+    # The lowest price of each year.
+    rows = run("PRINT ID BY YEAR NOPRINT BY LOWEST 1 PRICE", defines)
+    assert [row[2] for row in rows] == [5, 2, 4]
+    assert run("SUM ID BY LOWEST 1 YEAR", defines) == [(date(2023, 1, 1), 5)]
+
+
+def test_record_limit_comes_before_grouping(run: Run) -> None:
+    assert run("SUM ID WHERE RECORDLIMIT EQ 2") == [(3,)]
+    assert run("PRINT ID BY HIGHEST ID WHERE RECORDLIMIT EQ 2 WHERE ID GT 1") == [(3, 3), (2, 2)]
+
+
+def test_the_same_field_twice(run: Run) -> None:
+    assert run("PRINT ID ID/I9 WHERE ID EQ 1") == [(1, 1)]
+    assert run("SUM ID AVE.ID BY ID WHERE ID EQ 1") == [(1, 1, 1)]

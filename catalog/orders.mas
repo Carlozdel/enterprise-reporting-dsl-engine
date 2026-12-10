@@ -1,0 +1,22 @@
+$ One row per order. Its sales lines are in SALES, with the same ORDER_ID.
+FILENAME=ORDERS, SUFFIX=POSTGRES, REMARKS='Orders', $
+SEGNAME=ORDERS, SEGTYPE=S0, $
+  FIELDNAME=ORDER_ID,    ALIAS=order_id,    USAGE=I9,      ACTUAL=I4,   TITLE='Order,ID', $
+  FIELDNAME=ORDER_DATE,  ALIAS=order_date,  USAGE=YYMD,    ACTUAL=DATE, TITLE='Order,Date', $
+  FIELDNAME=STORE_ID,    ALIAS=store_id,    USAGE=I4,      ACTUAL=I4,   TITLE='Store,ID', $
+  FIELDNAME=CUST_ID,     ALIAS=cust_id,     USAGE=I8,      ACTUAL=I4,   MISSING=ON,
+    TITLE='Customer,ID', DESCRIPTION='Missing when the buyer is not identified', $
+  FIELDNAME=CHANNEL,     ALIAS=channel,     USAGE=A10,     ACTUAL=A10V, TITLE='Channel',
+    DESCRIPTION='STORE, ONLINE or PHONE', $
+  FIELDNAME=STATUS,      ALIAS=status,      USAGE=A10,     ACTUAL=A10V, TITLE='Status',
+    DESCRIPTION='OPEN, SHIPPED, DELIVERED or CANCELLED', $
+  FIELDNAME=SHIP_DATE,   ALIAS=ship_date,   USAGE=YYMD,    ACTUAL=DATE, MISSING=ON,
+    TITLE='Ship,Date', DESCRIPTION='Missing for open and cancelled orders', $
+  FIELDNAME=LINE_COUNT,  ALIAS=line_count,  USAGE=I9C,     ACTUAL=I4,   TITLE='Lines',
+    DESCRIPTION='Number of sales lines; 0 for cancelled orders', $
+  FIELDNAME=ORDER_TOTAL, ALIAS=order_total, USAGE=P15.2CM, ACTUAL=P7,   TITLE='Order,Total',
+    DESCRIPTION='Sum of AMOUNT over the sales lines', $
+  DEFINE ORDER_YEAR/YY = ORDER_DATE;
+    TITLE='Year', $
+  DEFINE ORDER_MONTH/YYM = ORDER_DATE;
+    TITLE='Month', $

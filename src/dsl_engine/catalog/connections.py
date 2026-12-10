@@ -20,12 +20,16 @@ _SETTINGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"host", "dbname", "user"}),
         frozenset({"port", "passfile", "sslmode"}),
     ),
-    "rest": (frozenset({"base_url"}), frozenset({"records"})),
+    "rest": (frozenset({"base_url"}), frozenset({"records", "next"})),
 }
 _FILE_SETTINGS = ("path", "passfile")
 
 SUFFIXES = {"DUCKDB": "duckdb", "POSTGRES": "postgres", "SQLITE": "sqlite", "REST": "rest"}
 """The SUFFIX values a master file may use, and the connection type each one needs."""
+
+
+SQL_DIALECTS = {"duckdb": "duckdb", "sqlite": "sqlite", "postgres": "postgres", "rest": "duckdb"}
+"""The SQL each connection type understands. Rows from an API are loaded into DuckDB first."""
 
 
 @dataclass(frozen=True)

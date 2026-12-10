@@ -1,0 +1,92 @@
+# Reports
+
+A report is a text file (`.fex`) with one or more requests. Run it with `dsl run`; add `--sql` to see
+the SQL it would send, without running anything.
+
+```
+-* Sales of 2024 and later, by year and channel
+TABLE FILE SALES
+SUM AMOUNT AVE.AMOUNT/D12.2 AS 'Average,Sale'
+BY HIGHEST SALE_YEAR
+BY CHANNEL
+WHERE SALE_DATE GE '2024-01-01'
+WHERE CHANNEL EQ 'ONLINE' OR 'PHONE'
+END
+```
+
+Words may be in upper or lower case, and line breaks do not matter. `-*` starts a comment. `SALES` is
+a file of the [catalog](catalog.md); real fields and the master file's `DEFINE` fields are used alike.
+
+Filtering, calculating, grouping and sorting all happen in the database, in one query. Rows from an
+API are first loaded into memory.
+
+## PRINT and SUM
+
+`PRINT` shows every row. `PRINT *` shows all the real fields. `SUM` adds rows up, with one line for
+each combination of `BY` values, or a single line without `BY`.
+
+| After a field | Effect |
+| --- | --- |
+| `/format` | Show it in another [format](catalog.md#formats): `AMOUNT/D12.2` |
+| `AS 'Title'` | Use this heading. A comma starts a new line |
+| `NOPRINT` | Leave the column out |
+
+With `SUM`, a prefix chooses another calculation: `AVE.` average, `MIN.`, `MAX.`, `CNT.` number of
+values, `CNT.DST.` number of different values. Missing values are left out of all of them. Text and
+dates cannot be added up, so they need a prefix or belong in `BY`.
+
+## BY
+
+`BY field` sorts and groups. A value that repeats is printed once. `BY HIGHEST field` sorts from high
+to low. `BY HIGHEST 10 field` and `BY LOWEST 10 field` keep only the first ten different values, within
+the `BY` fields above it. Missing values count as the lowest. `AS` and `NOPRINT` work here too.
+
+Rows that tie are in the order of the `KEYS` in the access file, so a report always comes out the same.
+
+## WHERE
+
+A row must pass every `WHERE`. The `;` at the end is optional.
+
+| Condition | Meaning |
+| --- | --- |
+| `EQ` `NE` `GT` `GE` `LT` `LE`, `IS` `IS-NOT` | Comparison |
+| `EQ 'A' OR 'B'`, `IN ('A', 'B')`, `NOT IN (...)` | One of several values, or none of them |
+| `FROM 1 TO 5`, `NOT-FROM 1 TO 5` | Inside or outside a range, ends included |
+| `CONTAINS 'x'`, `OMITS 'x'` | Text that has it, or not |
+| `LIKE 'A%'`, `NOT LIKE 'A%'` | `%` stands for any text, `_` for one character |
+| `IS MISSING`, `IS-NOT MISSING` | No value, or some value |
+| `AND`, `OR`, `NOT`, `( )` | Combine them. `AND` binds tighter than `OR` |
+
+Text is compared exactly, including capitals. Dates are written in quotes, as `'2024-12-31'` or the
+way the field shows them: `SALE_MONTH EQ '2024/12'`, `SALE_QUARTER EQ '2024 Q4'`.
+
+`WHERE RECORDLIMIT EQ 100` reads only the first 100 rows that pass the other conditions, before
+grouping and sorting. Use it to try a report on a large file.
+
+## Expressions
+
+`WHERE` and `DEFINE` share the same expressions:
+
+- `+ - * /` on numbers. Dividing by zero gives 0, and `5 / 2` is 2.5.
+- `|` joins text. `||` does too, dropping the blanks at the end of the first part.
+- `SHIP_DATE - ORDER_DATE` is a number of days. `SHIP_DATE + 7` is a date.
+- `IF condition THEN value ELSE value`, where a value may be another `IF`.
+
+The result of a `DEFINE` is fitted to its format. `I` formats drop the fraction, `P` formats round, `A`
+formats cut the text, and `YYM`, `YYQ` and `YY` turn a date into its month, quarter or year, ready to
+group by.
+
+In a `DEFINE`, missing numbers count as 0 and missing text as blank. With `MISSING ON`, the result is
+missing if all the fields it uses are. A calculation with a missing date is always missing.
+
+## Differences from the classic language
+
+- Numbers too wide for their format are shown in full, not as asterisks.
+- `AVE.` of a whole-number field has two decimals.
+- `SUM` of a text field is an error, where the classic language shows the last value it read.
+
+## Not supported yet
+
+`DEFINE FILE`, `COMPUTE`, `ACROSS`, `WHERE TOTAL`, `ON TABLE HOLD`, `JOIN`, headings and subtotals,
+functions, several verbs in a request, fields from several segments, and Dialog Manager (`-SET`,
+`&variables`). The engine says so when it meets one.

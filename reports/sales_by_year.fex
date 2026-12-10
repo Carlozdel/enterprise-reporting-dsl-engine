@@ -1,0 +1,6 @@
+-* Sales per year and channel. Source: DuckDB.
+TABLE FILE SALES
+SUM QUANTITY AMOUNT MARGIN CNT.DST.CUST_ID AS 'Identified,Customers'
+BY SALE_YEAR
+BY CHANNEL
+END

@@ -23,3 +23,4 @@ path = "../.sandbox/operations.sqlite"
 type = "rest"
 base_url = "http://127.0.0.1:28080/v1"
 records = "data"    # the JSON key that holds the list of rows
+next = "next"       # the JSON key that holds the address of the next page

@@ -59,7 +59,11 @@ class PostgresServer:
         if not (self._data / "PG_VERSION").exists():
             self._create()
         if not self.is_running():
-            options = f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+            options = (
+                f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"
+                # Nothing replicates this server, so loading a new table can skip the log.
+                " -c wal_level=minimal -c max_wal_senders=0 -c max_wal_size=4GB"
+            )
             self._pg_ctl("start", "-w", "-l", str(self.root / "postgres.log"), "-o", options)
 
     def stop(self) -> None:

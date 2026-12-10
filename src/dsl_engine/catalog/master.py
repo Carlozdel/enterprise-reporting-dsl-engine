@@ -4,9 +4,9 @@ import re
 from dataclasses import replace
 from pathlib import Path
 
+from ..formats import FormatError, check_compatible, parse_actual, parse_usage
 from .attributes import Attributes
 from .declarations import Declaration, read_declarations
-from .formats import FormatError, check_compatible, parse_actual, parse_usage
 from .model import Define, Field, Master, Segment
 from .problems import Problem
 

@@ -1,17 +1,16 @@
 """Checks the catalog against the real data sources: tables, columns, types and nulls."""
 
 from collections.abc import Iterator
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from ..formats import Actual, Kind
+from ..json_values import convert
 from ..sources import Column, ConnectionFailed, SourceError, describe_table, fetch_records
 from .catalog import Catalog, Entry
 from .connections import Connection
-from .formats import NUMERIC, Actual, Kind
 from .model import AccessSegment, Field, Segment
 from .problems import Problem, Severity
 
@@ -164,28 +163,8 @@ def _check_records(
 
 
 def _fits(value: Any, actual: Actual) -> bool:
-    if actual.kind in NUMERIC:
-        if isinstance(value, bool) or not isinstance(value, int | float | str):
-            return False
-        try:
-            number = Decimal(str(value))
-        except InvalidOperation:
-            return False
-        if not number.is_finite():
-            return False
-        if actual.kind is Kind.INTEGER:
-            limit = 2 ** (8 * (actual.length or 0) - 1)
-            return number == number.to_integral_value() and -limit <= number < limit
-        return True
-    if not isinstance(value, str):
-        return False
-    if actual.kind is Kind.ALPHA:
-        return len(value) <= (actual.length or 0)
     try:
-        if actual.kind is Kind.DATE:
-            date.fromisoformat(value)
-        elif actual.kind is Kind.DATETIME:
-            datetime.fromisoformat(value)
+        convert(value, actual)
     except ValueError:
         return False
-    return True
+    return actual.kind is not Kind.ALPHA or len(value) <= (actual.length or 0)

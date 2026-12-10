@@ -10,29 +10,44 @@ A metadata-driven reporting domain-specific language (DSL) compiler, logical que
 4. **Chained Hold Pipeline (`ON TABLE HOLD`):** Materializes intermediate result sets and dynamically synthesizes their `.mas` metadata descriptors for downstream report stages and multi-source `JOIN`s.
 5. **Dialog Manager & Batch Control Flow:** Evaluates `&` / `&&` variables, `-SET`, conditional `-IF ... -GOTO` branching, and `-REPEAT` loops prior to query compilation.
 
-## Catalog
+## Quick Start
+
+```bash
+uv sync --extra dev                         # install
+uv run python -m sandbox up                 # start the demo sources (a minute the first time)
+uv run dsl run reports/sales_by_year.fex    # run a report
+uv run dsl run --sql reports/sales_by_year.fex    # show its SQL instead
+```
+
+The report language is described in [docs/reports.md](docs/reports.md). What works today is
+`TABLE FILE` with `PRINT`, `SUM`, `BY` and `WHERE` on one file at a time; `ACROSS`, `COMPUTE`, `HOLD`,
+`JOIN` and Dialog Manager are still to come. There are examples in `reports/`.
+
+## Catalog and Demo Data
 
 The files in `catalog/` describe a fake company whose data lives in four different places:
 
-| File | Source | Contents |
+| File | Source | Rows |
 | --- | --- | --- |
-| `sales` | DuckDB | 20,000 sales from 2023 to 2025 |
-| `customers`, `store` | PostgreSQL | 500 customers, 12 stores |
-| `products`, `stock` | SQLite | 80 products, stock per store and product |
-| `vendors` | REST API | 15 vendors |
+| `sales` | DuckDB | 10,000,000 sales lines, from 2021 to 2025 |
+| `orders` | PostgreSQL | about 4,000,000 |
+| `customers`, `store` | PostgreSQL | 500,000 and 500 |
+| `products`, `stock` | SQLite | 5,000 and about 2,000,000 |
+| `vendors` | REST API | 1,000 |
 
-Inspect it with the `dsl` command:
+All of it is generated, and none of it is personal: customers are a number, a type and a date.
 
 ```bash
 uv run dsl list                   # every .mas and .acx file, with its status
 uv run dsl show sales             # the fields of one file
 uv run dsl check                  # every problem in the files
-uv run python -m sandbox up       # start the four demo sources and fill them
 uv run dsl check --live           # also compare the files with the real tables and API
-uv run python -m sandbox down     # stop the demo sources
+uv run python -m sandbox up --sales 1000000    # another size, from 1,000 to 100,000,000
+uv run python -m sandbox down     # stop the demo sources; the data is kept
 ```
 
-The supported syntax is described in [docs/catalog.md](docs/catalog.md).
+The data takes about 700 MB in `.sandbox/`, which can be deleted at any time. The syntax of the catalog
+files is described in [docs/catalog.md](docs/catalog.md).
 
 ## Development Setup
 

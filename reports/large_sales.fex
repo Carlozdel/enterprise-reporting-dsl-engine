@@ -1,0 +1,8 @@
+-* Online and phone sales of $1,000 or more since 2024, newest month first. Source: DuckDB.
+TABLE FILE SALES
+SUM CNT.SALE_ID AS 'Sales' AMOUNT AVE.AMOUNT AS 'Average,Sale' MAX.AMOUNT AS 'Largest,Sale'
+BY HIGHEST SALE_MONTH
+WHERE SALE_DATE FROM '2024-01-01' TO '2025-12-31'
+WHERE CHANNEL EQ 'ONLINE' OR 'PHONE'
+WHERE AMOUNT GE 1000
+END

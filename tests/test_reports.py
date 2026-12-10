@@ -1,0 +1,149 @@
+"""Whole reports against the sandbox, checked against totals worked out separately."""
+
+from collections import defaultdict
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dsl_engine.catalog import load_catalog
+from dsl_engine.cli import main
+from dsl_engine.execute import run_plan
+from dsl_engine.language import parse_requests
+from dsl_engine.planner import ReportErrors, plan_request
+from sandbox.company import PROJECT
+from sandbox.data import Company
+
+from .conftest import CATALOG, TEST_SALES, replace
+
+REPORTS = sorted((PROJECT / "reports").glob("*.fex"))
+
+
+def run(catalog: Path, report: str) -> list[tuple[Any, ...]]:
+    [request] = parse_requests(report)
+    return list(run_plan(plan_request(request, load_catalog(catalog))))
+
+
+def test_sales_by_year_and_channel(live_catalog: Path) -> None:
+    expected: dict[tuple[int, str], list[Any]] = defaultdict(lambda: [0, Decimal(0), Decimal(0)])
+    customers: dict[tuple[int, str], set[int]] = defaultdict(set)
+    for _, sales in Company(TEST_SALES).order_batches():
+        for row in sales.to_pylist():
+            key = (row["sale_date"].year, row["channel"])
+            expected[key][0] += row["quantity"]
+            expected[key][1] += row["amount"]
+            expected[key][2] += row["amount"] - row["quantity"] * row["unit_cost"]
+            if row["cust_id"]:
+                customers[key].add(row["cust_id"])
+
+    rows = run(
+        live_catalog,
+        "TABLE FILE SALES SUM QUANTITY AMOUNT MARGIN CNT.DST.CUST_ID BY SALE_YEAR BY CHANNEL END",
+    )
+    assert [(year.year, channel, *rest) for year, channel, *rest in rows] == [
+        (*key, *expected[key], len(customers[key])) for key in sorted(expected)
+    ]
+
+
+def test_two_databases_give_the_same_totals(live_catalog: Path) -> None:
+    in_duckdb = run(live_catalog, "TABLE FILE SALES SUM AMOUNT CNT.SALE_ID BY SALE_MONTH END")
+    in_postgres = run(
+        live_catalog,
+        "TABLE FILE ORDERS SUM ORDER_TOTAL LINE_COUNT BY ORDER_MONTH"
+        " WHERE STATUS NE 'CANCELLED' END",
+    )
+    assert len(in_duckdb) == 60
+    assert in_duckdb == in_postgres
+
+
+@pytest.mark.parametrize("report", REPORTS, ids=lambda path: path.stem)
+def test_example_reports(
+    report: Path, live_catalog: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--catalog", str(live_catalog), "run", str(report)]) == 0
+    output = capsys.readouterr()
+    assert "lines, " in output.err or "line, " in output.err
+    assert "Traceback" not in output.err
+
+
+def errors(report: str, catalog: Path = CATALOG) -> list[str]:
+    [request] = parse_requests(report)
+    with pytest.raises(ReportErrors) as caught:
+        plan_request(request, load_catalog(catalog))
+    return [f"{error.line}: {error}" for error in caught.value.errors]
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("PRINT AMOUT", "AMOUT is not a field in SALES; did you mean AMOUNT?"),
+        ("SUM AMOUNT BY REGION", "REGION is not a field in SALES"),
+        ("BY CHANNEL", "the request has no PRINT or SUM"),
+        ("SUM AMOUNT PRINT CHANNEL", "only one PRINT or SUM"),
+        ("SUM CHANNEL", "cannot add up CHANNEL, which is text; use it in BY"),
+        ("SUM SALE_DATE", "cannot add up SALE_DATE, which is a date"),
+        ("SUM *", "SUM needs field names"),
+        ("PRINT AVE.AMOUNT", "AVE. needs SUM"),
+        ("SUM PCT.AMOUNT", "the prefix PCT. is not supported yet"),
+        ("PRINT AMOUNT/Q5", "USAGE Q5 is not a supported format"),
+        ("PRINT AMOUNT/YYMD", "AMOUNT is a number; format YYMD cannot show it"),
+        ("PRINT SALE_YEAR/YYMD", "SALE_YEAR has format YY; it has no more detail for YYMD"),
+        ("PRINT */D5", "* cannot have a format"),
+        ("PRINT AMOUNT WHERE CHANNEL EQ 5", "CHANNEL (text) with 5 (a number); write '5' in"),
+        ("PRINT AMOUNT WHERE AMOUNT GT '5'", "numbers are written without quotes"),
+        ("PRINT AMOUNT WHERE SALE_DATE GT '2024-13-01'", "write it like '2024/12/31'"),
+        ("PRINT AMOUNT WHERE SALE_QUARTER EQ 'x'", "write it like '2024 Q4'"),
+        ("PRINT AMOUNT WHERE AMOUNT", "expected a condition, but AMOUNT is a value"),
+        ("PRINT AMOUNT WHERE AMOUNT LIKE '5%'", "LIKE needs text, but AMOUNT is a number"),
+        ("PRINT AMOUNT WHERE ABS(AMOUNT) GT 5", "functions are not supported yet (ABS)"),
+        ("PRINT AMOUNT WHERE SALE_DATE * 2 GT 5", "* needs a number, but SALE_DATE is a date"),
+        ("PRINT AMOUNT WHERE RECORDLIMIT GT 5", "write it as: WHERE RECORDLIMIT EQ 100"),
+        ("PRINT AMOUNT WHERE RECORDLIMIT EQ 0", "RECORDLIMIT must be a whole number above 0"),
+    ],
+)
+def test_mistakes_in_a_request(body: str, message: str) -> None:
+    [error] = errors(f"TABLE FILE SALES {body} END")
+    assert message in error
+
+
+def test_every_mistake_is_reported_on_its_line() -> None:
+    report = "TABLE FILE SALES\nSUM AMOUT\nBY CHANEL\nWHERE STORE EQ 5\nEND"
+    assert [error[:2] for error in errors(report)] == ["2:", "3:", "4:"]
+
+
+def test_no_far_fetched_suggestions() -> None:
+    assert errors("TABLE FILE SALES SUM AMOUNT BY REGION END") == [
+        "1: REGION is not a field in SALES"
+    ]
+
+
+def test_unknown_file() -> None:
+    [error] = errors("TABLE FILE SALE PRINT X END")
+    assert "there is no file SALE in the catalog (available: CUSTOMERS, ORDERS," in error
+
+
+def test_file_with_errors_is_not_used(catalog_copy: Path) -> None:
+    replace(catalog_copy / "sales.mas", "USAGE=A8", "USAGE=B8")
+    [error] = errors("TABLE FILE SALES PRINT AMOUNT END", catalog_copy)
+    assert "the catalog files of SALES have errors; run: dsl check" in error
+
+
+def test_only_one_segment_at_a_time(live_catalog: Path) -> None:
+    (live_catalog / "items.mas").write_text(
+        "FILENAME=ITEMS, SUFFIX=SQLITE, $\n"
+        "SEGNAME=PRODUCTS, $\nFIELD=PROD_ID, prod_id, I6, I4, $\n"
+        "FIELD=NAME, prod_name, A60, A60, $\n"
+        "SEGNAME=STOCK, PARENT=PRODUCTS, $\nFIELD=PROD_ID, prod_id, I6, I4, $\n"
+        "FIELD=QTY, qty_on_hand, I9, I4, $\n"
+    )
+    (live_catalog / "items.acx").write_text(
+        "SEGNAME=PRODUCTS, TABLENAME=products, CONNECTION=SQLITE_OPS, KEYS=1, $\n"
+        "SEGNAME=STOCK, TABLENAME=stock, CONNECTION=SQLITE_OPS, KEYFLD=PROD_ID, IXFLD=PROD_ID, $\n"
+    )
+    rows = run(live_catalog, "TABLE FILE ITEMS SUM QTY BY STOCK.PROD_ID WHERE QTY GT 0 END")
+    assert len(rows) > 10
+    [error] = errors("TABLE FILE ITEMS SUM QTY BY NAME END", live_catalog)
+    assert "several segments (PRODUCTS, STOCK)" in error
+    [error] = errors("TABLE FILE ITEMS PRINT PROD_ID END", live_catalog)
+    assert "write PRODUCTS.PROD_ID or STOCK.PROD_ID" in error

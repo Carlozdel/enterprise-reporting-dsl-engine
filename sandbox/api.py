@@ -1,7 +1,7 @@
 """The fake vendor API.
 
-GET /v1/vendors?page=1&page_size=10
-    {"data": [...], "page": 1, "total": 15, "next": "/v1/vendors?page=2&page_size=10"}
+GET /v1/vendors?page=1&page_size=100
+    {"data": [...], "page": 1, "total": 1000, "next": "/v1/vendors?page=2&page_size=100"}
 """
 
 import json
@@ -30,11 +30,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _vendors(self, query: dict[str, list[str]]) -> None:
         try:
             page = int(query.get("page", ["1"])[0])
-            size = int(query.get("page_size", ["10"])[0])
+            size = int(query.get("page_size", ["100"])[0])
         except ValueError:
             page = size = 0
-        if page < 1 or not 1 <= size <= 100:
-            self._reply(400, {"error": "page must be 1 or more, page_size 1 to 100"})
+        if page < 1 or not 1 <= size <= 500:
+            self._reply(400, {"error": "page must be 1 or more, page_size 1 to 500"})
             return
         # Read on every request, so reseeding needs no restart.
         vendors = json.loads((self.root / DATA_FILE).read_text(encoding="utf-8"))

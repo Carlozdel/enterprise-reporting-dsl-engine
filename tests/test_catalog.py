@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from dsl_engine.catalog import CatalogError, load_catalog
-from dsl_engine.catalog.validate import referenced_names
 
 from .conftest import CATALOG, replace
 
@@ -18,7 +17,9 @@ def problems(path: Path) -> list[str]:
 def test_project_catalog_is_clean() -> None:
     catalog = load_catalog(CATALOG)
     assert catalog.problems == []
-    assert list(catalog.entries) == ["CUSTOMERS", "PRODUCTS", "SALES", "STOCK", "STORE", "VENDORS"]
+    assert list(catalog.entries) == [
+        "CUSTOMERS", "ORDERS", "PRODUCTS", "SALES", "STOCK", "STORE", "VENDORS",
+    ]  # fmt: skip
     stock = catalog.entries["STOCK"]
     assert stock.master and stock.access
     location = stock.access.segments[0]
@@ -76,8 +77,8 @@ def test_file_that_is_not_text(catalog_copy: Path) -> None:
         (
             "sales.acx",
             "KEYS=SALE_ID",
-            "KEYS=12",
-            "sales.acx:1: error: KEYS=12, but segment SALES has only 11 fields",
+            "KEYS=13",
+            "sales.acx:1: error: KEYS=13, but segment SALES has only 12 fields",
         ),
         (
             "sales.mas",
@@ -97,19 +98,51 @@ def test_file_that_is_not_text(catalog_copy: Path) -> None:
             "sales.mas",
             "= QUANTITY * UNIT_PRICE",
             "= QTY * UNIT_PRICE",
-            "sales.mas:19: error: DEFINE GROSS_AMOUNT uses QTY, which is not a field in this file",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT: QTY is not a field in SALES",
         ),
         (
             "sales.mas",
             "= QUANTITY * UNIT_PRICE",
             "= MARGIN * 2",
-            "sales.mas:19: error: DEFINE GROSS_AMOUNT uses MARGIN, which must be defined before it",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT uses MARGIN, which must be defined before it",
+        ),
+        (
+            "sales.mas",
+            "= QUANTITY * UNIT_PRICE",
+            "= QUANTITY *",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT: the expression is not complete",
+        ),
+        (
+            "sales.mas",
+            "= QUANTITY * UNIT_PRICE",
+            "= QUANTITY * CHANNEL",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT: * needs a number, but CHANNEL is text",
+        ),
+        (
+            "sales.mas",
+            "= QUANTITY * UNIT_PRICE",
+            "=\n ABS(QUANTITY)",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT: functions are not supported yet (ABS)",
+        ),
+        (
+            "sales.mas",
+            "DEFINE GROSS_AMOUNT/P15.2CM",
+            "DEFINE GROSS_AMOUNT/A15",
+            "sales.mas:26: error: DEFINE GROSS_AMOUNT has format A15 (alphanumeric),"
+            " but its value is a number",
+        ),
+        (
+            "sales.mas",
+            "FIELDNAME=CHANNEL,",
+            "FIELDNAME=TOTAL,",
+            "sales.mas:11: error: TOTAL is a word of the report language,"
+            " so it cannot be used as a name",
         ),
         (
             "sales.mas",
             "DEFINE MARGIN",
             "DEFINE AMOUNT",
-            "sales.mas:21: error: AMOUNT is already defined on line 17",
+            "sales.mas:28: error: AMOUNT is already defined on line 18",
         ),
     ],
 )
@@ -163,20 +196,6 @@ def test_parent_and_child_segments(
         assert found == []
     else:
         assert expected in found[0].message
-
-
-@pytest.mark.parametrize(
-    ("expression", "names"),
-    [
-        ("(PRICE - COST) / PRICE * 100", ["PRICE", "COST"]),
-        ("IF QTY LE 5 AND REGION EQ 'EAST' THEN 1E3 ELSE 0", ["QTY", "REGION"]),
-        ("SUBSTR(30, NAME, 1, 5, 5, 'A5') | 'it''s NOT_A_FIELD'", ["NAME"]),
-        ("DECODE REGION(EAST 1 WEST 2 ELSE 0) + stock.qty", ["REGION", "STOCK.QTY"]),
-        ("IF CUST_ID IS MISSING THEN 'N' ELSE 'Y'", ["CUST_ID"]),
-    ],
-)
-def test_referenced_names(expression: str, names: list[str]) -> None:
-    assert referenced_names(expression) == names
 
 
 @pytest.mark.parametrize(

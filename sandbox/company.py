@@ -4,6 +4,8 @@ The table definitions are written out here, not derived from the catalog, so tha
 `dsl check --live` is a real comparison between two independent descriptions.
 """
 
+import hashlib
+import io
 import json
 import os
 import signal
@@ -18,18 +20,22 @@ from typing import Any
 
 import duckdb
 import httpx
+import psycopg
 import pyarrow as pa
+import pyarrow.csv
 from psycopg import sql
 
 from .api import DATA_FILE
-from .data import Table, generate
+from .data import DEFAULT_SALES, Company
 from .postgres import READER, PostgresServer
 
 PROJECT = Path(__file__).resolve().parent.parent
+WAREHOUSE, OPERATIONS, FILLED = "warehouse.duckdb", "operations.sqlite", "filled.json"
 
 _DUCKDB = """
 CREATE TABLE sales (
-    sale_id     INTEGER       NOT NULL PRIMARY KEY,
+    sale_id     INTEGER       NOT NULL,
+    order_id    INTEGER       NOT NULL,
     sale_date   DATE          NOT NULL,
     store_id    INTEGER       NOT NULL,
     cust_id     INTEGER,
@@ -44,27 +50,40 @@ CREATE TABLE sales (
 """
 
 _POSTGRES = """
-DROP TABLE IF EXISTS customers, store;
+DROP TABLE IF EXISTS customers, store, orders;
 CREATE TABLE customers (
-    cust_id       integer       PRIMARY KEY,
-    cust_name     varchar(60)   NOT NULL,
-    cust_type     varchar(10)   NOT NULL CHECK (cust_type IN ('RETAIL', 'BUSINESS')),
-    email         varchar(80),
-    city          varchar(40)   NOT NULL,
-    state         char(2)       NOT NULL,
-    join_date     date          NOT NULL,
-    credit_limit  numeric(10,2)
+    cust_id    integer      NOT NULL,
+    cust_type  varchar(10)  NOT NULL,
+    tier       varchar(10),
+    join_date  date         NOT NULL
 );
 CREATE TABLE store (
-    store_id    integer      PRIMARY KEY,
+    store_id    integer      NOT NULL,
     store_name  varchar(40)  NOT NULL,
     region      varchar(10)  NOT NULL,
-    city        varchar(40)  NOT NULL,
-    state       char(2)      NOT NULL,
+    store_type  varchar(10)  NOT NULL,
     open_date   date         NOT NULL,
     close_date  date,
     sq_feet     integer      NOT NULL
 );
+CREATE TABLE orders (
+    order_id     integer        NOT NULL,
+    order_date   date           NOT NULL,
+    store_id     integer        NOT NULL,
+    cust_id      integer,
+    channel      varchar(10)    NOT NULL,
+    status       varchar(10)    NOT NULL,
+    ship_date    date,
+    line_count   integer        NOT NULL,
+    order_total  numeric(12,2)  NOT NULL
+);
+"""
+
+# Added after loading, which is much faster than checking every row on the way in.
+_POSTGRES_KEYS = """
+ALTER TABLE customers ADD PRIMARY KEY (cust_id);
+ALTER TABLE store ADD PRIMARY KEY (store_id);
+ALTER TABLE orders ADD PRIMARY KEY (order_id);
 """
 
 _SQLITE = """
@@ -85,7 +104,7 @@ CREATE TABLE stock (
     reorder_level  INTEGER NOT NULL,
     last_count     DATE,
     PRIMARY KEY (store_id, prod_id)
-);
+) WITHOUT ROWID;
 """
 
 
@@ -103,17 +122,28 @@ class Sandbox:
     def postgres(self) -> PostgresServer:
         return PostgresServer(self.root, self.postgres_port)
 
-    def up(self) -> dict[str, Table]:
-        """Start everything and (re)create all the data. Safe to run again at any time."""
+    def up(self, sales: int | None = None, refill: bool = False) -> bool:
+        """Start everything, and fill the sources if needed. True if they were filled.
+
+        Data that is already there is kept, unless another size is asked for or the code that
+        generates it has changed.
+        """
         self.root.mkdir(parents=True, exist_ok=True)
-        tables = generate()
-        self._fill_duckdb(tables)
-        self._fill_sqlite(tables)
-        self._write_vendors(tables["vendors"])
         self.postgres.start()
-        self._fill_postgres(tables)
+        current = self._filled()
+        up_to_date = (
+            current.get("code") == _code_version()
+            and sales in (None, current.get("sales"))
+            and all((self.root / name).is_file() for name in (WAREHOUSE, OPERATIONS, DATA_FILE))
+        )
+        if refill or not up_to_date:
+            self._fill(sales or current.get("sales") or DEFAULT_SALES)
         self._start_api()
-        return tables
+        return refill or not up_to_date
+
+    def row_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = self._filled()["rows"]
+        return counts
 
     def down(self) -> None:
         self.postgres.stop()
@@ -123,52 +153,59 @@ class Sandbox:
 
     # --- data --------------------------------------------------------------------------------
 
-    def _fill_duckdb(self, tables: dict[str, Table]) -> None:
-        def fill(path: Path) -> None:
-            sales = tables["sales"]
-            columns = zip(*sales.rows, strict=True)
-            arrow = pa.table(dict(zip(sales.columns, map(list, columns), strict=True)))
-            with duckdb.connect(str(path)) as db:
-                db.execute(_DUCKDB)
-                db.register("new_sales", arrow)
-                db.execute("INSERT INTO sales BY NAME SELECT * FROM new_sales")
+    def _filled(self) -> dict[str, Any]:
+        """What the last complete fill left behind, or nothing if there was none."""
+        try:
+            filled: dict[str, Any] = json.loads((self.root / FILLED).read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+        return filled
 
-        self._replace_file("warehouse.duckdb", fill)
+    def _fill(self, sales: int) -> None:
+        (self.root / FILLED).unlink(missing_ok=True)
+        company = Company(sales)
+        self._write_vendors(company)
+        self._fill_sqlite(company)
+        self._fill_large_tables(company)
+        rows = {
+            "sales": sales,
+            "orders": company.orders_count,
+            "customers": company.customers.num_rows,
+            "store": company.store.num_rows,
+            "products": company.products.num_rows,
+            "stock": company.stock.num_rows,
+            "vendors": company.vendors.num_rows,
+        }
+        record = {"code": _code_version(), "sales": sales, "rows": rows}
+        self._replace_file(FILLED, lambda path: path.write_text(json.dumps(record, indent=1)))
 
-    def _fill_sqlite(self, tables: dict[str, Table]) -> None:
+    def _fill_large_tables(self, company: Company) -> None:
+        """Sales go to DuckDB and orders to PostgreSQL, batch by batch as they are generated."""
+        self._prepare_postgres()
+
         def fill(path: Path) -> None:
-            db = sqlite3.connect(path)
-            db.executescript(_SQLITE)
-            for name in ("products", "stock"):
-                table = tables[name]
-                marks = ", ".join("?" * len(table.columns))
-                # SQLite has no decimal or date type. It converts decimal text to a number
-                # because of the column's declared type, and keeps dates as ISO text.
-                rows = [
-                    tuple(v if v is None or isinstance(v, int) else str(v) for v in row)
-                    for row in table.rows
-                ]
-                db.executemany(
-                    f"INSERT INTO {name} ({', '.join(table.columns)}) VALUES ({marks})", rows
+            with duckdb.connect(str(path)) as duck, self.postgres.connect("crm") as postgres:
+                duck.execute(_DUCKDB)
+                postgres.execute(_POSTGRES)
+                _copy(postgres, "customers", company.customers)
+                _copy(postgres, "store", company.store)
+                for orders, sales in company.order_batches():
+                    _copy(postgres, "orders", orders)
+                    duck.register("batch", sales)
+                    duck.execute("INSERT INTO sales BY NAME SELECT * FROM batch")
+                    duck.unregister("batch")
+                postgres.execute(_POSTGRES_KEYS)
+                # The engine only ever reads, so its login can do nothing else.
+                postgres.execute(
+                    sql.SQL("GRANT SELECT ON customers, store, orders TO {}").format(
+                        sql.Identifier(READER)
+                    )
                 )
-            db.commit()
-            db.close()
+                postgres.execute("ANALYZE customers, store, orders")
 
-        self._replace_file("operations.sqlite", fill)
+        self._replace_file(WAREHOUSE, fill)
 
-    def _write_vendors(self, vendors: Table) -> None:
-        records = [dict(zip(vendors.columns, row, strict=True)) for row in vendors.rows]
-        text = json.dumps(records, default=lambda v: v.isoformat(), ensure_ascii=False, indent=1)
-        self._replace_file(DATA_FILE, lambda path: path.write_text(text, encoding="utf-8"))
-
-    def _replace_file(self, name: str, fill: Callable[[Path], Any]) -> None:
-        """Build the new file to one side, so nobody ever sees it half written."""
-        temporary = self.root / f"new-{name}"
-        temporary.unlink(missing_ok=True)
-        fill(temporary)
-        temporary.replace(self.root / name)
-
-    def _fill_postgres(self, tables: dict[str, Table]) -> None:
+    def _prepare_postgres(self) -> None:
         with self.postgres.connect(autocommit=True) as db:
             if not db.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (READER,)).fetchone():
                 db.execute(
@@ -178,20 +215,46 @@ class Sandbox:
                 )
             if not db.execute("SELECT 1 FROM pg_database WHERE datname = 'crm'").fetchone():
                 db.execute("CREATE DATABASE crm")
-        with self.postgres.connect("crm") as db:
-            db.execute(_POSTGRES)
-            for name in ("customers", "store"):
-                table = tables[name]
-                copy = sql.SQL("COPY {} ({}) FROM STDIN").format(
-                    sql.Identifier(name), sql.SQL(", ").join(map(sql.Identifier, table.columns))
-                )
-                with db.cursor() as cursor, cursor.copy(copy) as stream:
-                    for row in table.rows:
-                        stream.write_row(row)
-            # The engine only ever reads, so its login can do nothing else.
-            db.execute(
-                sql.SQL("GRANT SELECT ON customers, store TO {}").format(sql.Identifier(READER))
-            )
+
+    def _fill_sqlite(self, company: Company) -> None:
+        def fill(path: Path) -> None:
+            db = sqlite3.connect(path)
+            db.executescript(_SQLITE)
+            for name, table in (("products", company.products), ("stock", company.stock)):
+                # SQLite has no decimal or date type. It turns decimal text into a number because
+                # of the column's declared type, and keeps dates as ISO text.
+                columns = [
+                    column if pa.types.is_integer(column.type) else column.cast(pa.string())
+                    for column in table.columns
+                ]
+                marks = ", ".join("?" * len(columns))
+                for batch in pa.table(columns, table.column_names).to_batches(100_000):
+                    rows = zip(*(column.to_pylist() for column in batch.columns), strict=True)
+                    db.executemany(
+                        f"INSERT INTO {name} ({', '.join(table.column_names)}) VALUES ({marks})",
+                        rows,
+                    )
+            db.commit()
+            db.execute("ANALYZE")
+            db.close()
+
+        self._replace_file(OPERATIONS, fill)
+
+    def _write_vendors(self, company: Company) -> None:
+        text = json.dumps(
+            company.vendors.to_pylist(),
+            default=lambda value: value.isoformat(),
+            ensure_ascii=False,
+            indent=1,
+        )
+        self._replace_file(DATA_FILE, lambda path: path.write_text(text, encoding="utf-8"))
+
+    def _replace_file(self, name: str, fill: Callable[[Path], Any]) -> None:
+        """Build the new file to one side, so nobody ever sees it half written."""
+        temporary = self.root / f"new-{name}"
+        temporary.unlink(missing_ok=True)
+        fill(temporary)
+        temporary.replace(self.root / name)
 
     # --- API ---------------------------------------------------------------------------------
 
@@ -232,3 +295,20 @@ class Sandbox:
             time.sleep(0.1)
         process.kill()
         raise SandboxError(f"the vendor API did not start; see {self.root / 'api.log'}")
+
+
+def _copy(db: psycopg.Connection, name: str, table: pa.Table) -> None:
+    text = io.BytesIO()
+    pyarrow.csv.write_csv(table, text, pyarrow.csv.WriteOptions(include_header=False))
+    statement = sql.SQL("COPY {} ({}) FROM STDIN (FORMAT csv)").format(
+        sql.Identifier(name), sql.SQL(", ").join(map(sql.Identifier, table.column_names))
+    )
+    with db.cursor() as cursor, cursor.copy(statement) as stream:
+        stream.write(text.getbuffer())
+
+
+def _code_version() -> str:
+    """Changes whenever the code that generates or stores the data does."""
+    here = Path(__file__).resolve()
+    code = here.read_bytes() + here.with_name("data.py").read_bytes()
+    return hashlib.sha256(code).hexdigest()[:16]
