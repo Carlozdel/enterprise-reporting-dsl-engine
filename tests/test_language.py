@@ -2,19 +2,22 @@
 
 import pytest
 
-from dsl_engine.language import LanguageError, parse_expression, parse_requests
+from dsl_engine.language import LanguageError, parse_expression, parse_report
 from dsl_engine.language.syntax import (
     Arithmetic,
     Between,
     By,
     Compare,
     Conditional,
+    DefineFile,
+    Definition,
     IsMissing,
     Item,
     Logical,
     Name,
     Not,
     Number,
+    Request,
     String,
 )
 
@@ -32,7 +35,7 @@ def number(value: str) -> Number:
 
 
 def test_request() -> None:
-    [request] = parse_requests(
+    [request] = parse_report(
         "-* A comment\n"
         "TABLE FILE sales\n"
         "SUM AMOUNT/D12.2C AS 'Net,Total' AND AVE.QUANTITY cnt.dst.cust_id NOPRINT\n"
@@ -42,6 +45,7 @@ def test_request() -> None:
         "WHERE STORE_ID GT 5\n"
         "END\n"
     )
+    assert isinstance(request, Request)
     assert (request.file, request.line) == ("SALES", 2)
     [verb] = request.verbs
     assert (verb.name, verb.line) == ("SUM", 3)
@@ -58,8 +62,44 @@ def test_request() -> None:
 
 
 def test_several_requests_on_any_layout() -> None:
-    requests = parse_requests("table file a print * end TABLE\nFILE\nB\nSUM X\nBY Y END")
-    assert [(r.file, r.verbs[0].name) for r in requests] == [("A", "PRINT"), ("B", "SUM")]
+    requests = parse_report("table file a print * end TABLE\nFILE\nB\nSUM X\nBY Y END")
+    assert all(isinstance(request, Request) for request in requests)
+    assert [r.file for r in requests] == ["A", "B"]
+
+
+def test_define_file() -> None:
+    statements = parse_report(
+        "DEFINE FILE sales ADD\n"
+        "-* a comment\n"
+        "TWICE/P12.2C = AMOUNT * 2;\n"
+        "label / A5 MISSING ON = 'x';\n"
+        "PLAIN MISSING OFF=1;\n"
+        "END\n"
+        "DEFINE FILE SALES CLEAR END\n"
+        "DEFINE FILE * CLEAR END\n"
+    )
+    product = Arithmetic("*", Name("AMOUNT", 3), Number("2", 3), 3)
+    assert statements == [
+        DefineFile(
+            "SALES",
+            1,
+            (
+                Definition("TWICE", product, 3, format="P12.2C"),
+                Definition("LABEL", String("x", 4), 4, format="A5", missing=True),
+                Definition("PLAIN", Number("1", 5), 5),
+            ),
+            add=True,
+        ),
+        DefineFile("SALES", 7),
+        DefineFile("*", 8),
+    ]
+
+
+def test_add_and_clear_can_still_be_names() -> None:
+    [statement] = parse_report("DEFINE FILE S CLEAR ADD/I5 = 1; CLEAR = ADD; END")
+    assert isinstance(statement, DefineFile)
+    assert [d.name for d in statement.definitions] == ["ADD", "CLEAR"]
+    assert not statement.add
 
 
 @pytest.mark.parametrize(
@@ -176,12 +216,22 @@ def test_expression(source: str, expected: object) -> None:
         ("TABLE FILE S\nSUM A\nWHERE B BETWEEN 1\nEND", 4, "'END'; expected AND, as in: BETW"),
         ("TABLE FILE S\nSUM A\nWHERE B FROM 1 AND 5\nEND", 3, "'AND'; expected TO, as in: FROM"),
         ("TABLE FILE S\nSUM A\nBY HIGHEST 0 B\nEND", 3, "must be 1 or more"),
+        ("TABLE FILE S\nSUM A\nTABLE FILE S\nSUM A\nEND", 3, "found TABLE; is END missing before"),
+        ("DEFINE FILE S\nA/I5 = 1;", 2, "DEFINE FILE is not closed with END"),
+        ("DEFINE FILE S\nA/I5 = 1;\nTABLE FILE S", 3, "found TABLE; is END missing before it?"),
+        ("DEFINE FILE S\nA/I5 = B\nC/I5 = 1;\nEND", 3, "'C'; expected ';' at the end of the def"),
+        ("DEFINE FILE S\nA/I5 = B\nEND", 3, "'END'; expected ';' at the end of the definition"),
+        ("DEFINE FILE S\nA/I5 EQ B;\nEND", 2, "'EQ'; expected =, as in: NAME/FORMAT = expr"),
+        ("DEFINE FILE S\n5A = B;\nEND", 2, "expected NAME/FORMAT = expression; or END"),
+        ("DEFINE FILE S\nSUM/I5 = 1;\nEND", 2, "expected a name, but found SUM"),
+        ("DEFINE FILE S\nX.Y/I5 = 1;\nEND", 2, "X.Y cannot be the name of a new field"),
+        ("DEFINE FILE *\nA/I5 = 1;\nEND", 1, "* is only for: DEFINE FILE * CLEAR END"),
         ("TABLE FILE S\nSUM A, B\nEND", 2, "unexpected ','"),
     ],
 )
 def test_mistakes(source: str, line: int, message: str) -> None:
     with pytest.raises(LanguageError) as caught:
-        parse_requests(source)
+        parse_report(source)
     assert caught.value.line == line
     assert message in str(caught.value)
 

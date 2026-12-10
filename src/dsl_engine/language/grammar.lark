@@ -2,7 +2,10 @@
 //
 // Keywords are in any case. They are reserved everywhere: see parser.py.
 
-start: request*
+start: (request | define_file)*
+
+define_file: _DEFINE _FILE (QNAME | STAR) (ADD | CLEAR)? definition* _END
+definition: QNAME FORMAT? (MISSING_ON | MISSING_OFF)? "=" condition ";"
 
 request: _TABLE _FILE QNAME _phrase* _END
 
@@ -56,6 +59,7 @@ string: STRING
 // --- words ---------------------------------------------------------------------------------------
 
 _TABLE.2: /TABLE(?![\w.])/i
+_DEFINE.2: /DEFINE(?![\w.])/i
 _FILE.2: /FILE(?![\w.])/i
 _END.2: /END(?![\w.])/i
 _BY.2: /BY(?![\w.])/i
@@ -80,8 +84,14 @@ NOT_FROM.3: /NOT-FROM(?![\w.])/i
 BETWEEN.2: /BETWEEN(?![\w.])/i
 NOT_BETWEEN.3: /NOT(-|\s+)BETWEEN(?![\w.])/i
 
+// Followed by a format or "=", these are the names of fields being defined.
+ADD.2: /ADD(?![\w.])(?!\s*[\/=])/i
+CLEAR.2: /CLEAR(?![\w.])(?!\s*[\/=])/i
+MISSING_ON.2: /MISSING\s+ON(?![\w.])/i
+MISSING_OFF.2: /MISSING\s+OFF(?![\w.])/i
+
 QNAME: /[A-Za-z_]\w*(\.[A-Za-z_]\w*)*/
-FORMAT: /\/[A-Za-z]+[\d.]*[A-Za-z%]*/
+FORMAT: /\/[ \t]*[A-Za-z]+[\d.]*[A-Za-z%]*/
 STRING: /'(?:[^'\n]|'')*'/
 DECIMAL.2: /(\d+\.\d*|\.\d+)([eE][+-]?\d+)?|\d+[eE][+-]?\d+/
 INTEGER: /\d+/

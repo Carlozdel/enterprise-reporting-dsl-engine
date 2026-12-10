@@ -115,7 +115,31 @@ Expression = (
     | Conditional
 )
 
-# --- requests ------------------------------------------------------------------------------------
+# --- statements ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Definition:
+    """One virtual field: name/format = expression;"""
+
+    name: str
+    expression: Expression
+    line: int
+    format: str | None = None
+    missing: bool = False
+
+
+@dataclass(frozen=True)
+class DefineFile:
+    """DEFINE FILE ... END: virtual fields for the requests that follow."""
+
+    file: str
+    """The name of a file, or * for all of them."""
+    line: int
+    definitions: tuple[Definition, ...] = ()
+    add: bool = False
+    """Keep the fields of earlier DEFINE FILEs. Otherwise, with or without CLEAR, these replace
+    them."""
 
 
 @dataclass(frozen=True)
@@ -164,3 +188,6 @@ class Request:
     verbs: tuple[Verb, ...] = ()
     sorts: tuple[By, ...] = ()
     filters: tuple[Where, ...] = ()
+
+
+Statement = Request | DefineFile

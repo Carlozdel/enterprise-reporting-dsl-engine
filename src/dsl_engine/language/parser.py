@@ -14,6 +14,8 @@ from .syntax import (
     Call,
     Compare,
     Conditional,
+    DefineFile,
+    Definition,
     Expression,
     IsMissing,
     Item,
@@ -23,6 +25,7 @@ from .syntax import (
     Not,
     Number,
     Request,
+    Statement,
     String,
     Verb,
     Where,
@@ -30,13 +33,15 @@ from .syntax import (
 
 # Part of the standard language, and planned, but not understood yet.
 _NOT_YET = frozenset(
-    "ACROSS COMPUTE COUNT DEFINE FOOTING HEADING JOIN LIST ON RANKED SUBFOOT SUBHEAD TOTAL".split()
+    "ACROSS COMPUTE COUNT FOOTING HEADING JOIN LIST ON RANKED SUBFOOT SUBHEAD TOTAL".split()
 )
 RESERVED = _NOT_YET | frozenset(
-    "AND AS BETWEEN BY CONTAINS ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LE LIKE LOWEST LT"
-    " MISSING NE NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO WHERE".split()
+    "AND AS BETWEEN BY CONTAINS DEFINE ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LE LIKE LOWEST"
+    " LT MISSING NE NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO WHERE".split()
 )
 """Words that cannot be field names."""
+
+TOO_DEEP = "a calculation has too many steps inside each other; simplify it"
 
 
 class LanguageError(Exception):
@@ -47,9 +52,9 @@ class LanguageError(Exception):
         self.line = line
 
 
-def parse_requests(text: str) -> list[Request]:
-    requests: list[Request] = _parse(text, "start")
-    return requests
+def parse_report(text: str) -> list[Statement]:
+    statements: list[Statement] = _parse(text, "start")
+    return statements
 
 
 def parse_expression(text: str) -> Expression:
@@ -66,6 +71,8 @@ def _parse(text: str, start: str) -> Any:
         raise
     except UnexpectedInput as error:
         _explain(error, text, start)
+    except RecursionError:
+        raise LanguageError(1, TOO_DEEP) from None
 
 
 def _check_name(token: Token) -> Token:
@@ -74,7 +81,8 @@ def _check_name(token: Token) -> Token:
     if word in _NOT_YET:
         raise LanguageError(token.line or 1, f"{word} is not supported yet")
     if word in RESERVED and word != "RECORDLIMIT":
-        raise LanguageError(token.line or 1, f"expected a name, but found {word}")
+        hint = "; is END missing before it?" if word in ("TABLE", "DEFINE") else ""
+        raise LanguageError(token.line or 1, f"expected a name, but found {word}{hint}")
     return token
 
 
@@ -95,7 +103,9 @@ def _explain(error: UnexpectedInput, text: str, start: str) -> NoReturn:
         line = text.rstrip().count("\n") + 1
         if start == "expression":
             raise LanguageError(line, "the expression is not complete") from None
-        raise LanguageError(line, "the request is not closed with END") from None
+        opened = re.findall(r"(?im)^[ \t]*(TABLE|DEFINE)[ \t]+FILE\b", text)
+        what = "DEFINE FILE" if opened and opened[-1].upper() == "DEFINE" else "the request"
+        raise LanguageError(line, f"{what} is not closed with END") from None
 
     line = error.line
     position = error.pos_in_stream or 0
@@ -125,9 +135,15 @@ def _expected(error: UnexpectedInput) -> str:
     """What could have come instead, when that is a short list worth showing."""
     allowed = set(getattr(error, "accepts", None) or getattr(error, "allowed", None) or ())
     if "_TABLE" in allowed:
-        return "TABLE FILE"
+        return "TABLE FILE or DEFINE FILE"
     if allowed == {"_FILE"}:
         return "FILE"
+    if "EQUAL" in allowed:
+        return "=, as in: NAME/FORMAT = expression;"
+    if "SEMICOLON" in allowed and "_END" not in allowed:
+        return "';' at the end of the definition before it"
+    if "_END" in allowed and not allowed & {"_BY", "_WHERE"}:
+        return "NAME/FORMAT = expression; or END"
     if "_TO" in allowed:
         return "TO, as in: FROM 1 TO 5"
     if "_AND" in allowed and not allowed & {"_OR", "_END"}:
@@ -141,10 +157,31 @@ def _expected(error: UnexpectedInput) -> str:
 class _Builder(Transformer[Token, Any]):
     """Lark calls the method named after each grammar rule, innermost rules first."""
 
-    # --- requests ---
+    # --- statements ---
 
-    def start(self, requests: list[Request]) -> list[Request]:
-        return requests
+    def start(self, statements: list[Statement]) -> list[Statement]:
+        return statements
+
+    def define_file(self, parts: list[Any]) -> DefineFile:
+        file = parts[0]
+        options = {part.type for part in parts[1:] if isinstance(part, Token)}
+        definitions = tuple(part for part in parts if isinstance(part, Definition))
+        if file == "*" and (definitions or "CLEAR" not in options):
+            raise LanguageError(file.line, "* is only for: DEFINE FILE * CLEAR END")
+        return DefineFile(file.upper(), file.line, definitions, add="ADD" in options)
+
+    def definition(self, parts: list[Any]) -> Definition:
+        name, *options, expression = parts
+        if "." in name or name.upper() in RESERVED:
+            raise LanguageError(name.line, f"{name.upper()} cannot be the name of a new field")
+        types = {option.type: str(option) for option in options}
+        return Definition(
+            name.upper(),
+            expression,
+            name.line,
+            format=types["FORMAT"][1:].strip() if "FORMAT" in types else None,
+            missing="MISSING_ON" in types,
+        )
 
     def request(self, parts: list[Any]) -> Request:
         file, *phrases = parts
@@ -165,7 +202,7 @@ class _Builder(Transformer[Token, Any]):
         return Item(
             parts[0].upper(),
             parts[0].line,
-            format=options["FORMAT"][1:] if "FORMAT" in options else None,
+            format=options["FORMAT"][1:].strip() if "FORMAT" in options else None,
             title=options.get("TITLE"),
             hidden="NOPRINT" in options,
         )

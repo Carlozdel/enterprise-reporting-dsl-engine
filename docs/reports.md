@@ -15,7 +15,7 @@ END
 ```
 
 Words may be in upper or lower case, and line breaks do not matter. `-*` starts a comment. `SALES` is
-a file of the [catalog](catalog.md); real fields and the master file's `DEFINE` fields are used alike.
+a file of the [catalog](catalog.md); real fields and virtual fields are used alike.
 
 Filtering, calculating, grouping and sorting all happen in the database, in one query. Rows from an
 API are first loaded into memory.
@@ -64,9 +64,40 @@ way the field shows them: `SALE_MONTH EQ '2024/12'`, `SALE_QUARTER EQ '2024 Q4'`
 `WHERE RECORDLIMIT EQ 100` reads only the first 100 rows that pass the other conditions, before
 grouping and sorting. Use it to try a report on a large file.
 
+## DEFINE FILE
+
+Adds virtual fields to a file without touching its master file. They are calculated for each row, and
+work like any other field: in `PRINT`, `SUM`, `BY`, `WHERE`, and in the definitions below them.
+
+```
+DEFINE FILE SALES
+SIZE/A8 = IF AMOUNT LT 100 THEN 'SMALL' ELSE 'LARGE';
+COMMISSION/P15.2CM = AMOUNT * 0.02;
+PROFIT/P15.2CM = MARGIN - COMMISSION;
+END
+TABLE FILE SALES
+SUM PROFIT AS 'Profit'
+BY SIZE AS 'Size'
+END
+```
+
+Each definition is `NAME/FORMAT = expression;`, and the `;` is required. Without a format, a number gets
+`D12.2`; text and dates need one. Write `NAME/FORMAT MISSING ON = ...` for a field that can be missing.
+
+| Statement | Effect on the requests that follow it in the report |
+| --- | --- |
+| `DEFINE FILE SALES ... END` | These fields, and no others from an earlier `DEFINE FILE SALES` |
+| `DEFINE FILE SALES ADD ... END` | These fields as well as the earlier ones |
+| `DEFINE FILE SALES CLEAR END` | None. The fields of the master file always stay |
+| `DEFINE FILE * CLEAR END` | None, for every file |
+
+A definition may reuse the name of an existing field: after `AMOUNT/P15.2 = AMOUNT * 1.1;`, `AMOUNT` is
+the new value. The original is still there as `SALES.AMOUNT`, with its segment in front, and the master
+file's own calculations keep using it.
+
 ## Expressions
 
-`WHERE` and `DEFINE` share the same expressions:
+`WHERE`, `DEFINE FILE` and the `DEFINE`s of a master file share the same expressions:
 
 - `+ - * /` on numbers. Dividing by zero gives 0, and `5 / 2` is 2.5.
 - `|` joins text. `||` does too, dropping the blanks at the end of the first part.
@@ -88,6 +119,6 @@ missing if all the fields it uses are. A calculation with a missing date is alwa
 
 ## Not supported yet
 
-`DEFINE FILE`, `COMPUTE`, `ACROSS`, `WHERE TOTAL`, `ON TABLE HOLD`, `JOIN`, headings and subtotals,
+`COMPUTE`, `ACROSS`, `WHERE TOTAL`, `ON TABLE HOLD`, `JOIN`, headings and subtotals,
 functions, several verbs in a request, fields from several segments, and Dialog Manager (`-SET`,
 `&variables`). The engine says so when it meets one.

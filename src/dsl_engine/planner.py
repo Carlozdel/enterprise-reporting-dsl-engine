@@ -13,13 +13,24 @@ from sqlglot.errors import SqlglotError
 
 from .catalog import Catalog
 from .catalog.connections import SQL_DIALECTS, Connection
-from .catalog.fields import Fields
-from .catalog.model import Define, Field, Segment
+from .catalog.fields import AlreadyReported, Fields, Named
+from .catalog.model import Access, Field, Master, Segment
 from .dates import period
-from .expressions import Compiler, Type, Value, type_of
+from .expressions import Compiler, Type, type_of
 from .formats import FormatError, Kind, Usage, parse_usage
 from .language import LanguageError
-from .language.syntax import By, Compare, Expression, Item, Name, Number, Request
+from .language.parser import TOO_DEEP
+from .language.syntax import (
+    By,
+    Compare,
+    DefineFile,
+    Expression,
+    Item,
+    Name,
+    Number,
+    Request,
+    Statement,
+)
 
 _Part = TypeVar("_Part")
 
@@ -67,24 +78,75 @@ class Plan:
     """The real fields of the segment, for sources whose rows must be loaded first."""
 
 
-def plan_request(request: Request, catalog: Catalog) -> Plan:
-    """Raises ReportErrors with every mistake found."""
-    entry = catalog.entries.get(request.file)
+def plan_report(statements: list[Statement], catalog: Catalog) -> list[Plan]:
+    """One plan for each TABLE request. Raises ReportErrors with every mistake found."""
+    plans: list[Plan] = []
+    errors: list[LanguageError] = []
+    defined: dict[str, Fields] = {}  # what DEFINE FILE has added so far, for each file
+    for statement in statements:
+        try:
+            if isinstance(statement, DefineFile):
+                _define(statement, catalog, defined)
+            else:
+                plans.append(_plan_request(statement, catalog, defined.get(statement.file)))
+        except ReportErrors as found:
+            errors += found.errors
+    if errors:
+        raise ReportErrors(errors)
+    return plans
+
+
+def _define(statement: DefineFile, catalog: Catalog, defined: dict[str, Fields]) -> None:
+    if statement.file == "*":
+        defined.clear()
+        return
+    fields = defined.get(statement.file) if statement.add else None
+    if fields is None:
+        _, _, fields = _open(statement.file, statement.line, catalog)
+    defined[statement.file] = fields
+
+    errors: list[LanguageError] = []
+    for number, definition in enumerate(statement.definitions, 1):
+        later = {following.name for following in statement.definitions[number:]}
+        try:
+            fields.define(definition, later)
+        except AlreadyReported:
+            pass
+        except LanguageError as error:
+            errors.append(error)
+    if errors:
+        raise ReportErrors(errors)
+
+
+def _open(file: str, line: int, catalog: Catalog) -> tuple[Master, Access, Fields]:
+    """Find a file in the catalog, with the fields that its master file gives it."""
+    entry = catalog.entries.get(file)
     if entry is None:
         known = ", ".join(catalog.entries) or "none"
-        message = f"there is no file {request.file} in the catalog (available: {known})"
-        raise ReportErrors([LanguageError(request.line, message)])
+        message = f"there is no file {file} in the catalog (available: {known})"
+        raise ReportErrors([LanguageError(line, message)])
     if not entry.ok or not entry.master or not entry.access:
-        message = f"the catalog files of {request.file} have errors; run: dsl check"
-        raise ReportErrors([LanguageError(request.line, message)])
-
-    connections = {segment.connection for segment in entry.access.segments}
+        message = f"the catalog files of {file} have errors; run: dsl check"
+        raise ReportErrors([LanguageError(line, message)])
     # All connections of a file have the same type, because the file has a single SUFFIX.
-    dialect = SQL_DIALECTS[catalog.connections[connections.pop()].type]
-    query = _Query(request, Fields(entry.master, dialect))
+    connection = catalog.connections[entry.access.segments[0].connection]
+    return entry.master, entry.access, Fields(entry.master, SQL_DIALECTS[connection.type])
+
+
+def _plan_request(request: Request, catalog: Catalog, defined: Fields | None) -> Plan:
+    _, access, fields = _open(request.file, request.line, catalog)
+    try:
+        return _write_query(request, catalog, access, defined or fields)
+    except RecursionError:
+        raise ReportErrors([LanguageError(request.line, TOO_DEEP)]) from None
+
+
+def _write_query(request: Request, catalog: Catalog, access: Access, fields: Fields) -> Plan:
+    dialect = fields.dialect
+    query = _Query(request, fields)
     segment = query.analyze()
 
-    location = entry.access.segment(segment.name)
+    location = access.segment(segment.name)
     assert location
     connection = catalog.connections[location.connection]
     try:
@@ -92,9 +154,7 @@ def plan_request(request: Request, catalog: Catalog) -> Plan:
             f'"{location.table}"' if connection.type == "rest" else location.table, dialect=dialect
         )
     except SqlglotError:
-        message = (
-            f"TABLENAME {location.table} in {entry.access.path.name} is not a valid table name"
-        )
+        message = f"TABLENAME {location.table} in {access.path.name} is not a valid table name"
         raise ReportErrors([LanguageError(request.line, message)]) from None
     keys = [query.column(segment, name) for name in location.key_fields(segment)]
     sql = query.build(table, keys).sql(dialect, identify=True, pretty=True)
@@ -117,6 +177,7 @@ class _Query:
         self._fields = fields
         self._compiler = Compiler(fields.lookup, fields.dialect)
         self._errors: list[LanguageError] = []
+        self._unusable = False
         self._segments: set[str] = set()
         self._filters: list[exp.Expr] = []
         self._record_limit: int | None = None
@@ -148,9 +209,10 @@ class _Query:
                 request.line,
                 f"the request uses several segments ({names}); that is not supported yet",
             )
-        if self._errors:
+        if self._errors or self._unusable:
             raise ReportErrors(sorted(self._errors, key=lambda error: error.line))
-        return next(s for s in master.segments if s.name in self._segments)
+        used = (s for s in master.segments if s.name in self._segments)
+        return next(used, master.segments[0])  # it may use nothing but constants
 
     def _error(self, line: int, message: str) -> None:
         self._errors.append(LanguageError(line, message))
@@ -158,13 +220,15 @@ class _Query:
     def _attempt(self, step: Callable[[_Part], None], part: _Part) -> None:
         try:
             step(part)
+        except AlreadyReported:
+            self._unusable = True
         except LanguageError as error:
             self._errors.append(error)
 
     def _sort(self, by: By) -> None:
-        item, value = self._field(by.name, by.line)
-        column = Column(_title(by.title, item), item.usage, sort=True, hidden=by.hidden)
-        self.output.append((column, value.sql))
+        field = self._field(by.name, by.line)
+        column = Column(_title(by.title, field), field.usage, sort=True, hidden=by.hidden)
+        self.output.append((column, field.value.sql))
 
     def _printed(self, item: Item) -> None:
         if item.name == "*":
@@ -175,10 +239,10 @@ class _Query:
             raise LanguageError(
                 item.line, f"{prefix}. needs SUM; PRINT shows each row as it is ({item.name})"
             )
-        field, value = self._field(name, item.line)
+        field = self._field(name, item.line)
         usage = self._display_format(item, field.usage)
         column = Column(_title(item.title, field), usage, hidden=item.hidden)
-        self.output.append((column, value.sql))
+        self.output.append((column, field.value.sql))
 
     def _all_fields(self, item: Item) -> None:
         if item.format or item.title is not None:
@@ -195,17 +259,17 @@ class _Query:
         if item.name == "*":
             raise LanguageError(item.line, "SUM needs field names; * works only with PRINT")
         prefix, name = self._split_prefix(item)
-        field, value = self._field(name, item.line)
+        field = self._field(name, item.line)
         operation = prefix or "SUM"
-        if operation in ("SUM", "AVE") and value.type is not Type.NUMBER:
+        if operation in ("SUM", "AVE") and field.value.type is not Type.NUMBER:
             raise LanguageError(
                 item.line,
-                f"cannot add up {name}, which is {value.type};"
+                f"cannot add up {name}, which is {field.value.type};"
                 f" use it in BY, or with MIN., MAX., CNT. or CNT.DST.",
             )
 
         usage = field.usage
-        argument: exp.Expr = value.sql
+        argument: exp.Expr = field.value.sql
         heading: tuple[str, ...] = (operation,) if prefix and prefix != "SUM" else ()
         if operation.startswith("CNT"):
             usage = _COUNT_USAGE
@@ -239,11 +303,10 @@ class _Query:
                 self._segments |= value.segments
                 self._filters.append(value.sql)
 
-    def _field(self, name: str, line: int) -> tuple[Field | Define, Value]:
-        segment, item = self._fields.find(name, line)
-        value = self._fields.value(segment, item)
-        self._segments |= value.segments
-        return item, value
+    def _field(self, name: str, line: int) -> Named:
+        field = self._fields.get(name, line)
+        self._segments |= field.value.segments
+        return field
 
     def _split_prefix(self, item: Item) -> tuple[str, str]:
         """AVE.AMOUNT is an average. SALES.AMOUNT is a field of segment SALES."""
@@ -359,7 +422,7 @@ def _ordered(sql: exp.Expr, descending: bool) -> exp.Expr:
     return exp.Ordered(this=sql, desc=descending, nulls_first=not descending)
 
 
-def _title(own: str | None, item: Field | Define, heading: tuple[str, ...] = ()) -> tuple[str, ...]:
+def _title(own: str | None, item: Field | Named, heading: tuple[str, ...] = ()) -> tuple[str, ...]:
     if own is not None:
         return tuple(own.split(","))
     return (*heading, *(item.title or item.name).split(","))

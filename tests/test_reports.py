@@ -1,7 +1,7 @@
 """Whole reports against the sandbox, checked against totals worked out separately."""
 
 from collections import defaultdict
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +10,8 @@ import pytest
 from dsl_engine.catalog import load_catalog
 from dsl_engine.cli import main
 from dsl_engine.execute import run_plan
-from dsl_engine.language import parse_requests
-from dsl_engine.planner import ReportErrors, plan_request
+from dsl_engine.language import parse_report
+from dsl_engine.planner import ReportErrors, plan_report
 from sandbox.company import PROJECT
 from sandbox.data import Company
 
@@ -21,6 +21,7 @@ from .conftest import CATALOG, TEST_SALES, replace
 EXAMPLES = [
     "large_sales",
     "orders_by_status",
+    "sales_by_size",
     "sales_by_year",
     "stock_to_reorder",
     "vendors_by_country",
@@ -28,8 +29,8 @@ EXAMPLES = [
 
 
 def run(catalog: Path, report: str) -> list[tuple[Any, ...]]:
-    [request] = parse_requests(report)
-    return list(run_plan(plan_request(request, load_catalog(catalog))))
+    [plan] = plan_report(parse_report(report), load_catalog(catalog))
+    return list(run_plan(plan))
 
 
 def test_sales_by_year_and_channel(live_catalog: Path) -> None:
@@ -53,6 +54,111 @@ def test_sales_by_year_and_channel(live_catalog: Path) -> None:
     ]
 
 
+def test_define_file_totals(live_catalog: Path) -> None:
+    """The calculations of reports/sales_by_size.fex, against the same thing in Python."""
+    cent = Decimal("0.01")
+    expected: dict[str, list[Any]] = defaultdict(lambda: [0, Decimal(0), Decimal(0)])
+    for _, sales in Company(TEST_SALES).order_batches():
+        for row in sales.to_pylist():
+            if row["sale_date"].year != 2025:
+                continue
+            amount = row["amount"]
+            size = next(
+                (name for limit, name in ((0, "RETURN"), (100, "SMALL"), (1000, "MEDIUM"))
+                 if amount < limit),
+                "LARGE",
+            )  # fmt: skip
+            rate = Decimal("0.020") if row["channel"] == "STORE" else Decimal("0.005")
+            commission = (amount * rate).quantize(cent, ROUND_HALF_UP)
+            expected[size][0] += 1
+            expected[size][1] += commission
+            expected[size][2] += amount - row["quantity"] * row["unit_cost"] - commission
+
+    text = (PROJECT / "reports" / "sales_by_size.fex").read_text()
+    first, _ = plan_report(parse_report(text), load_catalog(live_catalog))
+    assert [
+        (size, n, commission, profit) for size, n, _, commission, profit in run_plan(first)
+    ] == [(size, *expected[size]) for size in sorted(expected)]
+
+
+def columns(*statements: str) -> list[str]:
+    """The headings of each request that follows some DEFINE FILEs."""
+    plans = plan_report(parse_report(" ".join(statements)), load_catalog(CATALOG))
+    return [" ".join(word for c in plan.columns for word in c.title) for plan in plans]
+
+
+A, B = "DEFINE FILE SALES A/I5 = 1; END", "DEFINE FILE SALES B/I5 = 2; END"
+ADD_B = "DEFINE FILE SALES ADD B/I5 = A + 1; END"
+PRINT_A, PRINT_B = "TABLE FILE SALES PRINT A END", "TABLE FILE SALES PRINT B END"
+
+
+def test_definitions_last_until_replaced() -> None:
+    assert columns(A, PRINT_A, PRINT_A, B, PRINT_B) == ["A", "A", "B"]
+    assert columns(A, ADD_B, PRINT_A, PRINT_B) == ["A", "B"]
+    assert columns("DEFINE FILE SALES ADD A/I5 = 1; END", PRINT_A) == ["A"]
+    # Another file's definitions are its own.
+    assert columns(A, "DEFINE FILE STORE A/I5 = 1; END", PRINT_A) == ["A"]
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        (A, B, PRINT_A),
+        (A, "DEFINE FILE SALES CLEAR END", PRINT_A),
+        (A, "DEFINE FILE * CLEAR END", PRINT_A),
+        (A, "DEFINE FILE SALES END", PRINT_A),
+        (PRINT_A, A),
+        ("DEFINE FILE STORE A/I5 = 1; END", PRINT_A),
+    ],
+)
+def test_definitions_that_are_gone_or_not_there_yet(statements: tuple[str, ...]) -> None:
+    with pytest.raises(ReportErrors, match="^A is not a field in SALES$"):
+        columns(*statements)
+
+
+@pytest.mark.parametrize(
+    ("definition", "message"),
+    [
+        ("X/I5 = AMOUT;", "AMOUT is not a field in SALES; did you mean AMOUNT?"),
+        ("X/I5 = Y; Y/I5 = 1;", "Y is used here, but defined only further down"),
+        ("X/I5 = X + 1;", "X is not a field in SALES"),
+        ("X = CHANNEL;", "DEFINE X is text, so it needs a format, such as /A20"),
+        ("X = SALE_DATE;", "DEFINE X is a date, so it needs a format, such as /YYMD"),
+        ("X/A5 = AMOUNT;", "DEFINE X has format A5 (alphanumeric), but its value is a number"),
+        ("X/Q5 = 1;", "DEFINE X: USAGE Q5 is not a supported format"),
+        ("X/I5 = AMOUNT GT 5;", "expected a value, but this is a condition"),
+        ("X = QUANTITY;" + "X = X + X * X;" * 40, "DEFINE X is too large"),
+        ("X = QUANTITY;" + "X = X + 1;" * 500, "too many steps inside each other"),
+    ],
+)
+def test_mistakes_in_a_definition_are_reported_once(definition: str, message: str) -> None:
+    # X is used all over the request, and in another definition, without adding to the noise.
+    [error] = errors(
+        f"DEFINE FILE SALES {definition} Z/D9.2 = X; END"
+        " TABLE FILE SALES SUM Z BY X WHERE X GT 1 END"
+    )
+    assert message in error
+
+
+@pytest.mark.parametrize("steps", [250, 400, 2_000])
+def test_a_deep_calculation_in_a_request(
+    steps: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "deep.fex"
+    report.write_text(f"TABLE FILE SALES PRINT AMOUNT WHERE {'QUANTITY + ' * steps} 1 GT 5 END")
+    assert main(["--catalog", str(CATALOG), "run", str(report)]) == 1
+    assert "too many steps inside each other" in capsys.readouterr().err
+
+
+def test_definitions_alone_are_not_a_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "only.fex"
+    report.write_text(A)
+    assert main(["--catalog", str(CATALOG), "run", str(report)]) == 1
+    assert "there is no TABLE FILE request" in capsys.readouterr().err
+
+
 def test_two_databases_give_the_same_totals(live_catalog: Path) -> None:
     in_duckdb = run(live_catalog, "TABLE FILE SALES SUM AMOUNT CNT.SALE_ID BY SALE_MONTH END")
     in_postgres = run(
@@ -74,9 +180,9 @@ def test_example_reports(name: str, live_catalog: Path, capsys: pytest.CaptureFi
 
 
 def errors(report: str, catalog: Path = CATALOG) -> list[str]:
-    [request] = parse_requests(report)
+    statements = parse_report(report)
     with pytest.raises(ReportErrors) as caught:
-        plan_request(request, load_catalog(catalog))
+        plan_report(statements, load_catalog(catalog))
     return [f"{error.line}: {error}" for error in caught.value.errors]
 
 

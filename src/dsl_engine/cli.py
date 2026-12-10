@@ -13,8 +13,8 @@ from .catalog.live import check_sources
 from .catalog.model import Segment
 from .display import print_report
 from .execute import run_plan
-from .language import LanguageError, parse_requests
-from .planner import Plan, ReportErrors, plan_request
+from .language import LanguageError, parse_report
+from .planner import Plan, ReportErrors, plan_report
 from .sources import SourceError
 
 
@@ -80,14 +80,11 @@ def _run(catalog: Catalog, path: Path, show_sql: bool) -> int:
     plans: list[Plan] = []
     errors: list[LanguageError] = []
     try:
-        requests = parse_requests(text)
+        plans = plan_report(parse_report(text), catalog)
     except LanguageError as error:
-        requests, errors = [], [error]
-    for request in requests:
-        try:
-            plans.append(plan_request(request, catalog))
-        except ReportErrors as found:
-            errors += found.errors
+        errors = [error]
+    except ReportErrors as found:
+        errors = found.errors
     for mistake in errors:
         print(f"{path}:{mistake.line}: error: {mistake}", file=sys.stderr)
     if errors:

@@ -17,8 +17,8 @@ from pytest_httpserver import HTTPServer
 
 from dsl_engine.catalog import load_catalog
 from dsl_engine.execute import run_plan
-from dsl_engine.language import parse_requests
-from dsl_engine.planner import plan_request
+from dsl_engine.language import parse_report
+from dsl_engine.planner import plan_report
 from sandbox.company import Sandbox
 
 COLUMNS = ("id", "qty", "price", "score", "word", "day", "later", "moment")
@@ -58,7 +58,7 @@ Run = Callable[..., list[tuple[Any, ...]]]
 def run(
     request: pytest.FixtureRequest, tmp_path: Path, sandbox: Sandbox, httpserver: HTTPServer
 ) -> Run:
-    """Runs a report on the table, after adding DEFINEs to its master file."""
+    """Runs a report, after adding DEFINEs to the master file or statements before the request."""
     kind = request.param
     if kind == "duckdb":
         path = tmp_path / "things.duckdb"
@@ -101,14 +101,14 @@ def run(
         "SEGNAME=THINGS, TABLENAME=things, CONNECTION=SOURCE, KEYS=ID, $\n"
     )
 
-    def run_report(report: str, defines: str = "") -> list[tuple[Any, ...]]:
+    def run_report(report: str, defines: str = "", before: str = "") -> list[tuple[Any, ...]]:
         (catalog / "things.mas").write_text(
             MASTER.format(suffix=kind.upper(), defines=defines), encoding="utf-8"
         )
         loaded = load_catalog(catalog)
         assert [str(problem) for problem in loaded.problems] == []
-        [parsed] = parse_requests(f"TABLE FILE THINGS {report} END")
-        return list(run_plan(plan_request(parsed, loaded)))
+        [plan] = plan_report(parse_report(f"{before} TABLE FILE THINGS {report} END"), loaded)
+        return list(run_plan(plan))
 
     return run_report
 
@@ -123,6 +123,7 @@ def test_print_all(run: Run) -> None:
     assert rows[2][1] is rows[2][3] is rows[2][4] is None
 
 
+@pytest.mark.parametrize("place", ["master", "DEFINE FILE"])
 @pytest.mark.parametrize(
     ("definition", "expected"),
     [
@@ -191,8 +192,12 @@ def test_print_all(run: Run) -> None:
         ),
     ],
 )
-def test_define(run: Run, definition: str, expected: list[Any]) -> None:
-    values = [row[0] for row in run("PRINT X", f"DEFINE {definition}; $")]
+def test_define(run: Run, definition: str, expected: list[Any], place: str) -> None:
+    if place == "master":
+        rows = run("PRINT X", defines=f"DEFINE {definition}; $")
+    else:
+        rows = run("PRINT X", before=f"DEFINE FILE THINGS {definition}; END")
+    values = [row[0] for row in rows]
     if isinstance(values[0], Decimal):
         expected = [Decimal(value) for value in expected]
     elif isinstance(values[0], date):
@@ -212,6 +217,33 @@ def test_define_can_use_another(run: Run) -> None:
         (Decimal("15.75"), "yes"),
         (Decimal("0.00"), "no"),
     ]
+
+
+def test_define_file_everywhere_in_a_request(run: Run) -> None:
+    before = """
+    DEFINE FILE THINGS
+    YEAR/YY = DAY;
+    SIZE/A5 = IF PRICE GE 10 THEN 'big' ELSE 'small';
+    DOUBLE/P14.2 = PRICE * 2;
+    MORE/P14.2 = DOUBLE + 1;
+    ONE/I1 = 1;
+    END
+    """
+    report = "SUM DOUBLE MAX.MORE CNT.ONE BY SIZE BY HIGHEST 1 YEAR WHERE MORE LT 100"
+    assert run(report, before=before) == [
+        ("big", date(2024, 1, 1), Decimal("21.00"), Decimal("22.00"), 1),
+        ("small", date(2025, 1, 1), Decimal("6.66"), Decimal("7.66"), 1),
+    ]
+    assert run("SUM ONE", before=before) == [(5,)]
+
+
+def test_define_file_can_replace_a_field(run: Run) -> None:
+    defines = "DEFINE TWICE/P14.2 = PRICE * 2; $"
+    before = "DEFINE FILE THINGS PRICE/P14.2 = PRICE + 1; PRICE/P14.2 = PRICE * 10; END"
+    # Each one builds on the one before. The master's own DEFINE still uses the real field, which
+    # can also be reached through its segment.
+    rows = run("PRINT PRICE THINGS.PRICE TWICE WHERE PRICE EQ 115", defines, before)
+    assert rows == [(Decimal("115.00"), Decimal("10.50"), Decimal("21.00"))]
 
 
 @pytest.mark.parametrize(
