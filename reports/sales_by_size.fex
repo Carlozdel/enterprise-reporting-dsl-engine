@@ -1,0 +1,24 @@
+-* Sales grouped by size, with calculations made for this report only. Source: DuckDB.
+DEFINE FILE SALES
+-* Returns have a negative amount.
+SIZE/A8 = IF AMOUNT LT 0 THEN 'RETURN'
+     ELSE IF AMOUNT LT 100 THEN 'SMALL'
+     ELSE IF AMOUNT LT 1000 THEN 'MEDIUM'
+     ELSE 'LARGE';
+COMMISSION_RATE/P6.3 = IF CHANNEL EQ 'STORE' THEN 0.020 ELSE 0.005;
+COMMISSION/P15.2CM   = AMOUNT * COMMISSION_RATE;
+PROFIT/P15.2CM       = MARGIN - COMMISSION;
+END
+
+TABLE FILE SALES
+SUM CNT.SALE_ID AS 'Sales' AMOUNT COMMISSION AS 'Commission' PROFIT AS 'Profit'
+BY SIZE AS 'Size'
+WHERE SALE_YEAR EQ 2025
+END
+
+-* The same definitions serve every later request on SALES.
+TABLE FILE SALES
+SUM PROFIT AS 'Profit' AVE.PROFIT AS 'Average,Profit'
+BY CHANNEL
+WHERE SALE_YEAR EQ 2025 AND SIZE IN ('MEDIUM', 'LARGE')
+END

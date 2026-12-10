@@ -10,12 +10,11 @@ import pytest
 from dsl_engine.catalog import load_catalog
 from dsl_engine.cli import main
 from dsl_engine.execute import run_plan
-from dsl_engine.language import parse_report
-from dsl_engine.planner import ReportErrors, plan_report
+from dsl_engine.planner import ReportErrors
 from sandbox.company import PROJECT
 from sandbox.data import Company
 
-from .conftest import CATALOG, TEST_SALES, replace
+from .conftest import CATALOG, TEST_SALES, plan_report, replace
 
 # By name, so that reports somebody is still working on do not count as failures.
 EXAMPLES = [
@@ -29,7 +28,7 @@ EXAMPLES = [
 
 
 def run(catalog: Path, report: str) -> list[tuple[Any, ...]]:
-    [plan] = plan_report(parse_report(report), load_catalog(catalog))
+    [plan] = plan_report(report, load_catalog(catalog))
     return list(run_plan(plan))
 
 
@@ -75,7 +74,7 @@ def test_define_file_totals(live_catalog: Path) -> None:
             expected[size][2] += amount - row["quantity"] * row["unit_cost"] - commission
 
     text = (PROJECT / "reports" / "sales_by_size.fex").read_text()
-    first, _ = plan_report(parse_report(text), load_catalog(live_catalog))
+    first, _ = plan_report(text, load_catalog(live_catalog))
     assert [
         (size, n, commission, profit) for size, n, _, commission, profit in run_plan(first)
     ] == [(size, *expected[size]) for size in sorted(expected)]
@@ -83,7 +82,7 @@ def test_define_file_totals(live_catalog: Path) -> None:
 
 def columns(*statements: str) -> list[str]:
     """The headings of each request that follows some DEFINE FILEs."""
-    plans = plan_report(parse_report(" ".join(statements)), load_catalog(CATALOG))
+    plans = plan_report(" ".join(statements), load_catalog(CATALOG))
     return [" ".join(word for c in plan.columns for word in c.title) for plan in plans]
 
 
@@ -180,9 +179,8 @@ def test_example_reports(name: str, live_catalog: Path, capsys: pytest.CaptureFi
 
 
 def errors(report: str, catalog: Path = CATALOG) -> list[str]:
-    statements = parse_report(report)
     with pytest.raises(ReportErrors) as caught:
-        plan_report(statements, load_catalog(catalog))
+        plan_report(report, load_catalog(catalog))
     return [f"{error.line}: {error}" for error in caught.value.errors]
 
 

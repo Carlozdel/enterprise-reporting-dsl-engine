@@ -17,9 +17,9 @@ from pytest_httpserver import HTTPServer
 
 from dsl_engine.catalog import load_catalog
 from dsl_engine.execute import run_plan
-from dsl_engine.language import parse_report
-from dsl_engine.planner import plan_report
 from sandbox.company import Sandbox
+
+from .conftest import plan_report
 
 COLUMNS = ("id", "qty", "price", "score", "word", "day", "later", "moment")
 ROWS: list[tuple[Any, ...]] = [
@@ -107,7 +107,7 @@ def run(
         )
         loaded = load_catalog(catalog)
         assert [str(problem) for problem in loaded.problems] == []
-        [plan] = plan_report(parse_report(f"{before} TABLE FILE THINGS {report} END"), loaded)
+        [plan] = plan_report(f"{before} TABLE FILE THINGS {report} END", loaded)
         return list(run_plan(plan))
 
     return run_report

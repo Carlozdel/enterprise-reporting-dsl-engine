@@ -20,8 +20,8 @@ uv run dsl run --sql reports/sales_by_year.fex    # show its SQL instead
 ```
 
 The report language is described in [docs/reports.md](docs/reports.md). What works today is
-`TABLE FILE` with `PRINT`, `SUM`, `BY` and `WHERE` on one file at a time; `ACROSS`, `COMPUTE`, `HOLD`,
-`JOIN` and Dialog Manager are still to come. There are examples in `reports/`.
+`DEFINE FILE`, and `TABLE FILE` with `PRINT`, `SUM`, `BY` and `WHERE`, on one file at a time; `COMPUTE`,
+`ACROSS`, `HOLD`, `JOIN` and Dialog Manager are still to come. There are examples in `reports/`.
 
 ## Catalog and Demo Data
 

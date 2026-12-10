@@ -14,7 +14,8 @@ from .catalog.model import Segment
 from .display import print_report
 from .execute import run_plan
 from .language import LanguageError, parse_report
-from .planner import Plan, ReportErrors, plan_report
+from .language.syntax import Request
+from .planner import Plan, ReportErrors, Session
 from .sources import SourceError
 
 
@@ -76,36 +77,44 @@ def _run(catalog: Catalog, path: Path, show_sql: bool) -> int:
         print(f"dsl: cannot read {path}: {reason}", file=sys.stderr)
         return 2
 
-    # Check the whole file before running any of it.
-    plans: list[Plan] = []
-    errors: list[LanguageError] = []
     try:
-        plans = plan_report(parse_report(text), catalog)
+        statements = parse_report(text)
     except LanguageError as error:
-        errors = [error]
-    except ReportErrors as found:
-        errors = found.errors
-    for mistake in errors:
-        print(f"{path}:{mistake.line}: error: {mistake}", file=sys.stderr)
-    if errors:
-        return 1
-    if not plans:
-        print(f"dsl: there is no TABLE FILE request in {path}", file=sys.stderr)
+        print(f"{path}:{error.line}: error: {error}", file=sys.stderr)
+        print("dsl: nothing ran, because the file cannot be read to the end", file=sys.stderr)
         return 1
 
-    for number, plan in enumerate(plans):
-        if number:
-            print()
-        if show_sql:
-            print(f"-- {plan.file}: {plan.connection.name} ({plan.connection.type})")
-            print(f"{plan.sql};")
-            continue
+    total = sum(isinstance(statement, Request) for statement in statements)
+    done = 0
+    session = Session(catalog)
+    for statement in statements:
         try:
-            _print_plan(plan)
-        except SourceError as error:
+            plan = session.plan(statement)
+            if plan is None:
+                continue
+            if done:
+                print()
+            if show_sql:
+                print(f"-- {plan.file}: {plan.connection.name} ({plan.connection.type})")
+                print(f"{plan.sql};")
+            else:
+                _print_plan(plan)
+        except (ReportErrors, SourceError) as error:
+            # Whatever follows may depend on this statement, so it is not even looked at.
             sys.stdout.flush()
-            print(f"dsl: {error}", file=sys.stderr)
+            if isinstance(error, ReportErrors):
+                for mistake in error.errors:
+                    print(f"{path}:{mistake.line}: error: {mistake}", file=sys.stderr)
+            else:
+                print(f"{path}:{statement.line}: error: {error}", file=sys.stderr)
+            verb = "translated" if show_sql else "completed"
+            progress = f"{done} of {_count(total, 'request')} {verb}"
+            print(f"dsl: stopped at line {statement.line}; {progress}", file=sys.stderr)
             return 1
+        done += 1
+    if not total:
+        print(f"dsl: there is no TABLE FILE request in {path}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -119,13 +128,19 @@ def _print_plan(plan: Plan) -> None:
             lines += 1
             yield row
 
-    for line in print_report(plan.columns, counted()):
-        print(line)
+    printed = False
+    try:
+        for line in print_report(plan.columns, counted()):
+            print(line)
+            printed = True
+    except SourceError as error:
+        if printed:
+            raise SourceError(f"{error} (the report above is incomplete)") from error
+        raise
     sys.stdout.flush()
     # Not part of the report, so it stays out of the way when the output goes to a file.
     elapsed = time.monotonic() - started
-    word = "line" if lines == 1 else "lines"
-    print(f"\n{plan.file}: {lines:,} {word}, {elapsed:.2f} s", file=sys.stderr)
+    print(f"\n{plan.file}: {_count(lines, 'line')}, {elapsed:.2f} s", file=sys.stderr)
 
 
 def _list(catalog: Catalog) -> int:
@@ -242,7 +257,7 @@ def _check(catalog: Catalog, live: bool) -> int:
 
 
 def _count(number: int, word: str) -> str:
-    return f"{number} {word}" if number == 1 else f"{number} {word}s"
+    return f"{number:,} {word}" if number == 1 else f"{number:,} {word}s"
 
 
 def _table(

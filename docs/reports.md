@@ -20,6 +20,20 @@ a file of the [catalog](catalog.md); real fields and virtual fields are used ali
 Filtering, calculating, grouping and sorting all happen in the database, in one query. Rows from an
 API are first loaded into memory.
 
+## When something is wrong
+
+The statements of a report run in order, and the report stops at the first one with an error. The
+requests before it have been printed; the ones after it are not run, because they may depend on it. The
+last message says how far it got, and the exit code is 1:
+
+```text
+report.fex:27: error: SIZE is not a field in SALES
+dsl: stopped at line 25; 1 of 2 requests completed
+```
+
+If the text itself is broken, for instance because an `END` or a `;` is missing, nothing runs: there is
+no telling where one request ends and the next begins.
+
 ## PRINT and SUM
 
 `PRINT` shows every row. `PRINT *` shows all the real fields. `SUM` adds rows up, with one line for

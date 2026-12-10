@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from dsl_engine.catalog import Catalog
+from dsl_engine.language import parse_report
+from dsl_engine.planner import Plan, Session
 from sandbox.company import PROJECT, Sandbox
 from sandbox.postgres import find_binaries
 
@@ -47,6 +50,13 @@ def live_catalog(catalog_copy: Path, sandbox: Sandbox) -> Path:
     replace(catalog_copy / "connections.toml", "25432", str(sandbox.postgres_port))
     replace(catalog_copy / "connections.toml", "28080", str(sandbox.api_port))
     return catalog_copy
+
+
+def plan_report(text: str, catalog: Catalog) -> list[Plan]:
+    """The plans of all the requests in a report, without running any."""
+    session = Session(catalog)
+    plans = [session.plan(statement) for statement in parse_report(text)]
+    return [plan for plan in plans if plan]
 
 
 def replace(path: Path, old: str, new: str) -> None:

@@ -46,7 +46,7 @@ _COUNT_USAGE = parse_usage("I9C")
 
 
 class ReportErrors(Exception):
-    """Everything that is wrong with a request."""
+    """Everything that is wrong with one statement."""
 
     def __init__(self, errors: list[LanguageError]) -> None:
         super().__init__("\n".join(str(error) for error in errors))
@@ -78,22 +78,23 @@ class Plan:
     """The real fields of the segment, for sources whose rows must be loaded first."""
 
 
-def plan_report(statements: list[Statement], catalog: Catalog) -> list[Plan]:
-    """One plan for each TABLE request. Raises ReportErrors with every mistake found."""
-    plans: list[Plan] = []
-    errors: list[LanguageError] = []
-    defined: dict[str, Fields] = {}  # what DEFINE FILE has added so far, for each file
-    for statement in statements:
-        try:
-            if isinstance(statement, DefineFile):
-                _define(statement, catalog, defined)
-            else:
-                plans.append(_plan_request(statement, catalog, defined.get(statement.file)))
-        except ReportErrors as found:
-            errors += found.errors
-    if errors:
-        raise ReportErrors(errors)
-    return plans
+class Session:
+    """What a report has set up so far.
+
+    Statements are planned one at a time, in order, each one only when the ones before it are done.
+    The first that raises ReportErrors must end the report: later ones may depend on it.
+    """
+
+    def __init__(self, catalog: Catalog) -> None:
+        self._catalog = catalog
+        self._defined: dict[str, Fields] = {}  # what DEFINE FILE has added, for each file
+
+    def plan(self, statement: Statement) -> Plan | None:
+        """The plan of a TABLE request. Other statements only affect the ones after them."""
+        if isinstance(statement, DefineFile):
+            _define(statement, self._catalog, self._defined)
+            return None
+        return _plan_request(statement, self._catalog, self._defined.get(statement.file))
 
 
 def _define(statement: DefineFile, catalog: Catalog, defined: dict[str, Fields]) -> None:
@@ -177,7 +178,6 @@ class _Query:
         self._fields = fields
         self._compiler = Compiler(fields.lookup, fields.dialect)
         self._errors: list[LanguageError] = []
-        self._unusable = False
         self._segments: set[str] = set()
         self._filters: list[exp.Expr] = []
         self._record_limit: int | None = None
@@ -209,7 +209,7 @@ class _Query:
                 request.line,
                 f"the request uses several segments ({names}); that is not supported yet",
             )
-        if self._errors or self._unusable:
+        if self._errors:
             raise ReportErrors(sorted(self._errors, key=lambda error: error.line))
         used = (s for s in master.segments if s.name in self._segments)
         return next(used, master.segments[0])  # it may use nothing but constants
@@ -220,8 +220,6 @@ class _Query:
     def _attempt(self, step: Callable[[_Part], None], part: _Part) -> None:
         try:
             step(part)
-        except AlreadyReported:
-            self._unusable = True
         except LanguageError as error:
             self._errors.append(error)
 
