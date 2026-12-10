@@ -33,8 +33,8 @@ _NOT_YET = frozenset(
     "ACROSS COMPUTE COUNT DEFINE FOOTING HEADING JOIN LIST ON RANKED SUBFOOT SUBHEAD TOTAL".split()
 )
 RESERVED = _NOT_YET | frozenset(
-    "AND AS BY CONTAINS ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LE LIKE LOWEST LT MISSING NE"
-    " NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO WHERE".split()
+    "AND AS BETWEEN BY CONTAINS ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LE LIKE LOWEST LT"
+    " MISSING NE NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO WHERE".split()
 )
 """Words that cannot be field names."""
 
@@ -128,6 +128,10 @@ def _expected(error: UnexpectedInput) -> str:
         return "TABLE FILE"
     if allowed == {"_FILE"}:
         return "FILE"
+    if "_TO" in allowed:
+        return "TO, as in: FROM 1 TO 5"
+    if "_AND" in allowed and not allowed & {"_OR", "_END"}:
+        return "AND, as in: BETWEEN 1 AND 5"
     if "_END" in allowed and "QNAME" not in allowed and "COMPARE" not in allowed:
         return "PRINT, SUM, BY, WHERE or END"
     return ""
@@ -243,7 +247,7 @@ class _Builder(Transformer[Token, Any]):
 
     def between(self, parts: list[Any]) -> Between:
         operand, word, low, high = parts
-        return Between(operand, low, high, word.type == "NOT_FROM", word.line)
+        return Between(operand, low, high, word.type.startswith("NOT_"), word.line)
 
     def _arithmetic(self, parts: list[Any]) -> Arithmetic:
         left, operator, right = parts

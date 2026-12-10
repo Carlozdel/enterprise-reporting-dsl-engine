@@ -51,7 +51,8 @@ A row must pass every `WHERE`. The `;` at the end is optional.
 | --- | --- |
 | `EQ` `NE` `GT` `GE` `LT` `LE`, `IS` `IS-NOT` | Comparison |
 | `EQ 'A' OR 'B'`, `IN ('A', 'B')`, `NOT IN (...)` | One of several values, or none of them |
-| `FROM 1 TO 5`, `NOT-FROM 1 TO 5` | Inside or outside a range, ends included |
+| `BETWEEN 1 AND 5`, `NOT BETWEEN 1 AND 5` | Inside a range, both ends included; or outside it |
+| `FROM 1 TO 5`, `NOT-FROM 1 TO 5` | The same, in the classic spelling |
 | `CONTAINS 'x'`, `OMITS 'x'` | Text that has it, or not |
 | `LIKE 'A%'`, `NOT LIKE 'A%'` | `%` stands for any text, `_` for one character |
 | `IS MISSING`, `IS-NOT MISSING` | No value, or some value |

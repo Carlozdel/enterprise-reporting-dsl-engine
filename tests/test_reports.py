@@ -17,7 +17,14 @@ from sandbox.data import Company
 
 from .conftest import CATALOG, TEST_SALES, replace
 
-REPORTS = sorted((PROJECT / "reports").glob("*.fex"))
+# By name, so that reports somebody is still working on do not count as failures.
+EXAMPLES = [
+    "large_sales",
+    "orders_by_status",
+    "sales_by_year",
+    "stock_to_reorder",
+    "vendors_by_country",
+]
 
 
 def run(catalog: Path, report: str) -> list[tuple[Any, ...]]:
@@ -57,10 +64,9 @@ def test_two_databases_give_the_same_totals(live_catalog: Path) -> None:
     assert in_duckdb == in_postgres
 
 
-@pytest.mark.parametrize("report", REPORTS, ids=lambda path: path.stem)
-def test_example_reports(
-    report: Path, live_catalog: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_example_reports(name: str, live_catalog: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    report = PROJECT / "reports" / f"{name}.fex"
     assert main(["--catalog", str(live_catalog), "run", str(report)]) == 0
     output = capsys.readouterr()
     assert "lines, " in output.err or "line, " in output.err

@@ -152,6 +152,7 @@ def test_print_all(run: Run) -> None:
         # Conditions
         ("X/A1 = IF QTY GT 0 THEN 'Y' ELSE 'N'", ["Y", "N", "N", "N", "Y"]),
         ("X/A1 = IF QTY IS MISSING THEN 'Y' ELSE 'N'", ["N", "N", "Y", "N", "N"]),
+        ("X/A1 = IF ID BETWEEN 2 AND 4 THEN 'Y' ELSE 'N'", ["N", "Y", "Y", "Y", "N"]),
         ("X/A1 = IF QTY EQ 0 THEN 'Y' ELSE 'N'", ["N", "Y", "Y", "N", "N"]),
         (
             "X/A1 = IF NOT (QTY GT 0 AND PRICE GT 50) THEN 'Y' ELSE 'N'",
@@ -226,6 +227,17 @@ def test_define_can_use_another(run: Run) -> None:
         ("ID NOT IN (2, 4)", [1, 3, 5]),
         ("ID FROM 2 TO 4", [2, 3, 4]),
         ("ID NOT-FROM 2 TO 4", [1, 5]),
+        ("ID BETWEEN 2 AND 4", [2, 3, 4]),
+        ("ID NOT BETWEEN 2 AND 4", [1, 5]),
+        ("NOT ID BETWEEN 2 AND 4", [1, 5]),
+        ("ID BETWEEN 2 AND 4 AND QTY LT 0 OR ID EQ 1", [1, 4]),
+        ("PRICE BETWEEN 3.33 AND 10.50", [1, 3, 4]),
+        ("QTY BETWEEN -2 AND 3", [1, 2, 4]),
+        ("QTY NOT BETWEEN 0 AND 3", [4, 5]),  # the missing one is neither inside nor outside
+        ("DAY BETWEEN '2024-01-31' AND '2024/08/15'", [1, 2, 3]),
+        ("DAY NOT BETWEEN '2024-01-31' AND '2024/08/15'", [4, 5]),
+        ("WORD BETWEEN 'A' AND 'B'", [1]),
+        ("DAY BETWEEN '2024-01-01' AND LATER", [1, 3, 4]),
         ("ID EQ 1 OR ID GT 3 AND QTY GT 0", [1, 5]),
         ("(ID EQ 1 OR ID GT 3) AND QTY LT 0", [4]),
         ("NOT (ID EQ 1 OR ID GT 3)", [2, 3]),

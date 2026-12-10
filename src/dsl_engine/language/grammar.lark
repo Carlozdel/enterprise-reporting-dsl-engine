@@ -35,6 +35,7 @@ compare: _sum (COMPARE | NOT_LIKE) _sum
 is_missing: _sum COMPARE _MISSING
 one_of: _sum (IN | NOT_IN) "(" _constant ("," _constant)* ")"
 between: _sum (FROM | NOT_FROM) _sum _TO _sum
+       | _sum (BETWEEN | NOT_BETWEEN) _sum _AND _sum
 
 _sum: add | _product
 add: _sum (PLUS | MINUS | CONCAT) _product
@@ -76,6 +77,8 @@ IN.2: /IN(?![\w.])/i
 NOT_IN.3: /NOT\s+IN(?![\w.])/i
 FROM.2: /FROM(?![\w.])/i
 NOT_FROM.3: /NOT-FROM(?![\w.])/i
+BETWEEN.2: /BETWEEN(?![\w.])/i
+NOT_BETWEEN.3: /NOT(-|\s+)BETWEEN(?![\w.])/i
 
 QNAME: /[A-Za-z_]\w*(\.[A-Za-z_]\w*)*/
 FORMAT: /\/[A-Za-z]+[\d.]*[A-Za-z%]*/

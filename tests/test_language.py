@@ -127,6 +127,20 @@ def test_several_requests_on_any_layout() -> None:
         ("NOT A EQ MISSING", Not(IsMissing(name("A"), False, 1), 1)),
         ("A FROM 1 TO 5", Between(name("A"), number("1"), number("5"), False, 1)),
         ("A NOT-FROM 1 TO 5", Between(name("A"), number("1"), number("5"), True, 1)),
+        ("A between 1 and 5", Between(name("A"), number("1"), number("5"), False, 1)),
+        ("A NOT BETWEEN 1 AND 5", Between(name("A"), number("1"), number("5"), True, 1)),
+        (
+            # The first AND belongs to BETWEEN, the second joins two conditions.
+            "A BETWEEN 1 AND 5 AND B EQ 'x' OR 'y'",
+            Logical(
+                "AND",
+                (
+                    Between(name("A"), number("1"), number("5"), False, 1),
+                    Compare("EQ", name("B"), (text("x"), text("y")), 1),
+                ),
+                1,
+            ),
+        ),
         (
             "IF A GT 1 THEN 'x' ELSE IF A LT 0 THEN 'y' ELSE 'z'",
             Conditional(
@@ -158,6 +172,9 @@ def test_expression(source: str, expected: object) -> None:
         ("TABLE FILE S\nSUM A\nWHERE B EQ 'x\nEND", 3, "text is missing its closing quote"),
         ('TABLE FILE S\nSUM A\nWHERE B EQ "x"\nEND', 3, "use single quotes"),
         ("TABLE FILE S\nSUM A\nWHERE B GT 5 OR 6\nEND", 3, "GT cannot be followed by a list"),
+        ("TABLE FILE S\nSUM A\nWHERE B BETWEEN 1 TO 5\nEND", 3, "'TO'; expected AND, as in: BETW"),
+        ("TABLE FILE S\nSUM A\nWHERE B BETWEEN 1\nEND", 4, "'END'; expected AND, as in: BETW"),
+        ("TABLE FILE S\nSUM A\nWHERE B FROM 1 AND 5\nEND", 3, "'AND'; expected TO, as in: FROM"),
         ("TABLE FILE S\nSUM A\nBY HIGHEST 0 B\nEND", 3, "must be 1 or more"),
         ("TABLE FILE S\nSUM A, B\nEND", 2, "unexpected ','"),
     ],
