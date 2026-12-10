@@ -8,6 +8,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from .calculate import CalculationError
 from .catalog import Catalog, CatalogError, Entry, Severity, has_errors, load_catalog
 from .catalog.live import check_sources
 from .catalog.model import Segment
@@ -97,9 +98,12 @@ def _run(catalog: Catalog, path: Path, show_sql: bool) -> int:
             if show_sql:
                 print(f"-- {plan.file}: {plan.connection.name} ({plan.connection.type})")
                 print(f"{plan.sql};")
+                if plan.calculations:
+                    names = ", ".join(calculation.name for calculation in plan.calculations)
+                    print(f"-- COMPUTE, on the lines this returns: {names}")
             else:
                 _print_plan(plan)
-        except (ReportErrors, SourceError) as error:
+        except (ReportErrors, SourceError, CalculationError) as error:
             # Whatever follows may depend on this statement, so it is not even looked at.
             sys.stdout.flush()
             if isinstance(error, ReportErrors):
@@ -133,9 +137,9 @@ def _print_plan(plan: Plan) -> None:
         for line in print_report(plan.columns, counted()):
             print(line)
             printed = True
-    except SourceError as error:
+    except (SourceError, CalculationError) as error:
         if printed:
-            raise SourceError(f"{error} (the report above is incomplete)") from error
+            raise type(error)(f"{error} (the report above is incomplete)") from error
         raise
     sys.stdout.flush()
     # Not part of the report, so it stays out of the way when the output goes to a file.

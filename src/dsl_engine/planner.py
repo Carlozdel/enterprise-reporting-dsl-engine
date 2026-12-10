@@ -1,28 +1,31 @@
 """Works out what a report request means, and writes the SQL that answers it.
 
 All filtering, calculating, grouping and sorting is left to the database, in a single query. Only
-the finished lines of the report travel back.
+the finished lines of the report travel back. COMPUTE is then worked out on those lines.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from typing import TypeVar
 
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from .calculate import Calculation, Calculator, Slot
 from .catalog import Catalog
 from .catalog.connections import SQL_DIALECTS, Connection
 from .catalog.fields import AlreadyReported, Fields, Named
 from .catalog.model import Access, Field, Master, Segment
 from .dates import period
-from .expressions import Compiler, Type, type_of
+from .expressions import DEFAULT_USAGE, Compiler, Type, Value, type_of
 from .formats import FormatError, Kind, Usage, parse_usage
 from .language import LanguageError
 from .language.parser import TOO_DEEP
 from .language.syntax import (
     By,
     Compare,
+    Computed,
     DefineFile,
     Expression,
     Item,
@@ -63,6 +66,8 @@ class Column:
     sort: bool = False
     """It comes from BY, so a value that repeats is printed once."""
     hidden: bool = False
+    average: bool = False
+    """It comes from AVE., and keeps all its decimals until COMPUTE has used it."""
 
 
 @dataclass(frozen=True)
@@ -74,8 +79,19 @@ class Plan:
     dialect: str
     sql: str
     columns: tuple[Column, ...]
+    calculations: tuple[Calculation, ...]
+    """The columns that the query does not return, in the order to work them out."""
     fields: tuple[Field, ...]
     """The real fields of the segment, for sources whose rows must be loaded first."""
+
+
+class _OnlyLater(LanguageError):
+    """A COMPUTE refers to one further down, whose value exists only on the lines above."""
+
+    def __init__(self, name: Name, slot: Slot) -> None:
+        message = f"{name.text} is calculated only further down; LAST {name.text} would work"
+        super().__init__(name.line, message)
+        self.slot = slot
 
 
 class Session:
@@ -165,9 +181,34 @@ def _write_query(request: Request, catalog: Catalog, access: Access, fields: Fie
         location.table,
         dialect,
         sql,
-        tuple(column for column, _ in query.output),
+        tuple(output.column for output in query.outputs),
+        tuple(query.calculations),
         segment.fields,
     )
+
+
+@dataclass(frozen=True)
+class _Measure:
+    """What a name stands for on a line of the report: a field, or an aggregate of it."""
+
+    operation: str
+    """SUM, AVE, CNT.DST and so on. Empty for PRINT, and for the fields in BY."""
+    name: str
+    field: Named
+    usage: Usage
+    sql: exp.Expr
+    value: Value
+
+
+@dataclass(frozen=True)
+class _Output:
+    """A column of the report, and where it comes from."""
+
+    column: Column
+    label: str
+    sql: exp.Expr | None = None
+    """None for a COMPUTE."""
+    measure: _Measure | None = None
 
 
 class _Query:
@@ -176,13 +217,24 @@ class _Query:
     def __init__(self, request: Request, fields: Fields) -> None:
         self._request = request
         self._fields = fields
-        self._compiler = Compiler(fields.lookup, fields.dialect)
+        self._compiler = Compiler(
+            lambda name: self._field(name.text, name.line).value, fields.dialect
+        )
         self._errors: list[LanguageError] = []
         self._segments: set[str] = set()
         self._filters: list[exp.Expr] = []
         self._record_limit: int | None = None
-        self._summing = False
-        self.output: list[tuple[Column, exp.Expr]] = []
+        self._summing = any(verb.name == "SUM" for verb in request.verbs[:1])
+        self._compute_names = {
+            item.definition.name
+            for verb in request.verbs
+            for item in verb.items
+            if isinstance(item, Computed)
+        }
+        self._later: dict[str, Slot] = {}  # COMPUTEs still to be worked out
+        self._computed: dict[str, Slot | None] = {}  # None: it has an error
+        self.outputs: list[_Output] = []
+        self.calculations: list[Calculation] = []
 
     # --- analysis ----------------------------------------------------------------------------
 
@@ -197,11 +249,17 @@ class _Query:
         for by in request.sorts:
             self._attempt(self._sort, by)
         for verb in request.verbs[:1]:
-            self._summing = verb.name == "SUM"
-            for item in verb.items:
-                self._attempt(self._summed if self._summing else self._printed, item)
+            places = [self._reserve(item) for item in verb.items]
+            for item, place in zip(verb.items, places, strict=True):
+                if isinstance(item, Computed) and place is not None:
+                    self._attempt(partial(self._calculate, place=place), item)
         for where in request.filters:
             self._attempt(self._filter, where.condition)
+        if not any(output.sql for output in self.outputs):
+            # Nothing but COMPUTEs. The query must still say how many lines there are.
+            lines = exp.Count(this=exp.Star()) if self._summing else exp.Literal.number(1)
+            column = Column(("LINES",), _COUNT_USAGE, hidden=True)
+            self.outputs.append(_Output(column, "LINES", lines))
 
         if not self._errors and len(self._segments) > 1:
             names = ", ".join(s.name for s in master.segments if s.name in self._segments)
@@ -220,69 +278,168 @@ class _Query:
     def _attempt(self, step: Callable[[_Part], None], part: _Part) -> None:
         try:
             step(part)
+        except AlreadyReported:
+            pass
         except LanguageError as error:
             self._errors.append(error)
 
     def _sort(self, by: By) -> None:
         field = self._field(by.name, by.line)
+        measure = _Measure("", by.name, field, field.usage, field.value.sql, field.value)
         column = Column(_title(by.title, field), field.usage, sort=True, hidden=by.hidden)
-        self.output.append((column, field.value.sql))
+        self.outputs.append(_Output(column, by.name, measure.sql, measure))
 
-    def _printed(self, item: Item) -> None:
+    def _reserve(self, item: Item | Computed) -> int | None:
+        """Add the column of an item, and say where it is if it is a COMPUTE.
+
+        COMPUTEs get their places first and are worked out afterwards, because they may refer to
+        each other's values on the line above.
+        """
+        if isinstance(item, Item):
+            self._attempt(self._listed, item)
+            return None
+        definition = item.definition
+        try:
+            usage = parse_usage(definition.format) if definition.format else DEFAULT_USAGE
+        except FormatError as error:
+            self._error(definition.line, f"COMPUTE {definition.name}: {error}")
+            self._computed[definition.name] = None
+            return None
+        title = tuple((definition.name if item.title is None else item.title).split(","))
+        column = Column(title, usage, hidden=item.hidden)
+        self.outputs.append(_Output(column, definition.name))
+        place = len(self.outputs) - 1
+        self._later[definition.name] = Slot(place, _stored_value(definition.name, usage))
+        return place
+
+    def _listed(self, item: Item) -> None:
+        """A field after PRINT or SUM."""
         if item.name == "*":
             self._all_fields(item)
             return
-        prefix, name = self._split_prefix(item)
-        if prefix:
-            raise LanguageError(
-                item.line, f"{prefix}. needs SUM; PRINT shows each row as it is ({item.name})"
-            )
-        field = self._field(name, item.line)
-        usage = self._display_format(item, field.usage)
-        column = Column(_title(item.title, field), usage, hidden=item.hidden)
-        self.output.append((column, field.value.sql))
+        measure = self._measure(item.name, item.line)
+        heading: tuple[str, ...] = ()
+        if measure.operation not in ("", "SUM"):
+            heading = tuple(measure.operation.replace("DST", "DISTINCT").split("."))
+        column = Column(
+            _title(item.title, measure.field, heading),
+            self._display_format(item, measure.usage),
+            hidden=item.hidden,
+            average=measure.operation == "AVE",
+        )
+        self.outputs.append(_Output(column, item.name, measure.sql, measure))
 
     def _all_fields(self, item: Item) -> None:
+        if self._summing:
+            raise LanguageError(item.line, "SUM needs field names; * works only with PRINT")
         if item.format or item.title is not None:
             raise LanguageError(item.line, "* cannot have a format or a title of its own")
-        segments = self._fields.master.segments
-        for segment in segments:
+        for segment in self._fields.master.segments:
             for field in segment.fields:
                 value = self._fields.value(segment, field)
                 self._segments |= value.segments
                 column = Column(_title(None, field), field.usage, hidden=item.hidden)
-                self.output.append((column, value.sql))
+                self.outputs.append(_Output(column, field.name, value.sql))
 
-    def _summed(self, item: Item) -> None:
-        if item.name == "*":
-            raise LanguageError(item.line, "SUM needs field names; * works only with PRINT")
-        prefix, name = self._split_prefix(item)
-        field = self._field(name, item.line)
-        operation = prefix or "SUM"
-        if operation in ("SUM", "AVE") and field.value.type is not Type.NUMBER:
+    def _measure(self, full_name: str, line: int) -> _Measure:
+        prefix, name = self._split_prefix(full_name, line)
+        if prefix and not self._summing:
             raise LanguageError(
-                item.line,
-                f"cannot add up {name}, which is {field.value.type};"
+                line, f"{prefix}. needs SUM; PRINT shows each row as it is ({full_name})"
+            )
+        field = self._field(name, line)
+        value = field.value
+        if not self._summing:
+            return _Measure("", name, field, field.usage, value.sql, value)
+
+        operation = prefix or "SUM"
+        if operation in ("SUM", "AVE") and value.type is not Type.NUMBER:
+            raise LanguageError(
+                line,
+                f"cannot add up {name}, which is {value.type};"
                 f" use it in BY, or with MIN., MAX., CNT. or CNT.DST.",
             )
-
         usage = field.usage
-        argument: exp.Expr = field.value.sql
-        heading: tuple[str, ...] = (operation,) if prefix and prefix != "SUM" else ()
+        argument = value.sql
         if operation.startswith("CNT"):
             usage = _COUNT_USAGE
+            value = Value(argument, Type.NUMBER, usage, whole=True)
             if operation == "CNT.DST":
                 argument = exp.Distinct(expressions=[argument])
-                heading = ("CNT", "DISTINCT")
-        elif operation == "AVE" and usage.kind is Kind.INTEGER:
-            usage = parse_usage("D12.2")  # an average of whole numbers is rarely whole
+        elif operation == "AVE":
+            value = Value(argument, Type.NUMBER, usage)
+            if usage.kind is Kind.INTEGER:
+                usage = parse_usage("D12.2")  # an average of whole numbers is rarely whole
+        sql = _AGGREGATES[operation.split(".")[0]](this=argument)
+        return _Measure(operation, name, field, usage, sql, value)
 
+    # --- COMPUTE -----------------------------------------------------------------------------
+
+    def _calculate(self, item: Computed, place: int) -> None:
+        definition = item.definition
+        name = definition.name
+        own = Slot(place, _stored_value(name, self.outputs[place].column.usage))
+        if self._later.get(name) == own:
+            del self._later[name]
+
+        def find(wanted: Name) -> Slot:
+            try:
+                return self._on_the_line(wanted)
+            except LanguageError:
+                if wanted.text != name:
+                    raise
+                raise LanguageError(
+                    wanted.line,
+                    f"{name} has no value yet; LAST {name} is the one on the line above",
+                ) from None
+
+        def find_last(wanted: Name) -> Slot:
+            if wanted.text == name:
+                return own
+            try:
+                return self._on_the_line(wanted)
+            except _OnlyLater as later:
+                return later.slot  # on the line above, it has been worked out
+
+        usage = parse_usage(definition.format) if definition.format else None
+        try:
+            cell = Calculator(find, find_last).prepare(definition, usage)
+        except LanguageError:
+            self._computed[name] = None
+            raise
+        self.calculations.append(Calculation(name, place, cell))
+        self._computed[name] = own
+
+    def _on_the_line(self, name: Name) -> Slot:
+        """Find the value that a name in a COMPUTE stands for, adding a hidden column if needed."""
+        if name.text in self._computed:
+            slot = self._computed[name.text]
+            if slot is None:
+                raise AlreadyReported(name.line, f"the COMPUTE of {name.text} has an error")
+            return slot
+        for place, output in enumerate(self.outputs):
+            if output.column.sort and output.label == name.text and output.measure:
+                return Slot(place, output.measure.value)
+        try:
+            measure = self._measure(name.text, name.line)
+        except LanguageError as error:
+            later = self._later.get(name.text)
+            if later is None:
+                raise
+            raise _OnlyLater(name, later) from error
+        for place, output in enumerate(self.outputs):
+            known = output.measure
+            # Its format must be the field's own: AMOUNT/P12.0 has lost the cents.
+            if known and (known.operation, known.name) == (measure.operation, measure.name):
+                if output.column.usage == measure.usage:
+                    return Slot(place, measure.value)
         column = Column(
-            _title(item.title, field, heading),
-            self._display_format(item, usage),
-            hidden=item.hidden,
+            (name.text,), measure.usage, hidden=True, average=measure.operation == "AVE"
         )
-        self.output.append((column, _AGGREGATES[operation.split(".")[0]](this=argument)))
+        self.outputs.append(_Output(column, name.text, measure.sql, measure))
+        return Slot(len(self.outputs) - 1, measure.value)
+
+    # --- WHERE and fields --------------------------------------------------------------------
 
     def _filter(self, condition: Expression) -> None:
         match condition:
@@ -302,22 +459,31 @@ class _Query:
                 self._filters.append(value.sql)
 
     def _field(self, name: str, line: int) -> Named:
-        field = self._fields.get(name, line)
+        try:
+            field = self._fields.get(name, line)
+        except LanguageError:
+            if name in self._compute_names:
+                raise LanguageError(
+                    line,
+                    f"{name} comes from COMPUTE, which works on the finished lines of the report;"
+                    " only another COMPUTE can use it",
+                ) from None
+            raise
         self._segments |= field.value.segments
         return field
 
-    def _split_prefix(self, item: Item) -> tuple[str, str]:
+    def _split_prefix(self, name: str, line: int) -> tuple[str, str]:
         """AVE.AMOUNT is an average. SALES.AMOUNT is a field of segment SALES."""
-        first, _, rest = item.name.partition(".")
+        first, _, rest = name.partition(".")
         if not rest or self._fields.master.segment(first):
-            return "", item.name
+            return "", name
         if first == "CNT" and rest.startswith("DST."):
             return "CNT.DST", rest.removeprefix("DST.")
         if first in _AGGREGATES:
             return first, rest
         if first in _PREFIXES_NOT_YET:
-            raise LanguageError(item.line, f"the prefix {first}. is not supported yet")
-        return "", item.name
+            raise LanguageError(line, f"the prefix {first}. is not supported yet")
+        return "", name
 
     def _display_format(self, item: Item, usage: Usage) -> Usage:
         """The format written after the field (AMOUNT/D12.2), or the field's own."""
@@ -346,14 +512,15 @@ class _Query:
 
     def build(self, table: exp.Table, keys: list[exp.Expr]) -> exp.Select:
         sorts = self._request.sorts
-        names = list(_unique_names(self._request, self.output))
+        columns = [(output.label, output.sql) for output in self.outputs if output.sql]
+        names = list(_unique_names(label for label, _ in columns))
         # DuckDB reads a table in the order it was filled. PostgreSQL starts wherever it likes, and
         # SQLite may read backwards.
         natural_order = [] if self._fields.dialect == "duckdb" else keys
         query = exp.select(
             *(
                 exp.alias_(sql, name, quoted=True)
-                for (_, sql), name in zip(self.output, names, strict=True)
+                for (_, sql), name in zip(columns, names, strict=True)
             )
         )
         if self._record_limit is None:
@@ -426,15 +593,15 @@ def _title(own: str | None, item: Field | Named, heading: tuple[str, ...] = ()) 
     return (*heading, *(item.title or item.name).split(","))
 
 
-def _unique_names(request: Request, output: list[tuple[Column, exp.Expr]]) -> Iterator[str]:
+def _unique_names(labels: Iterable[str]) -> Iterator[str]:
     """A readable, distinct name for each column of the query."""
-    words = [by.name for by in request.sorts]
-    for verb in request.verbs:
-        words += [item.name for item in verb.items]
-    if len(words) != len(output):  # PRINT *
-        words = [" ".join(column.title) for column, _ in output]
     seen: dict[str, int] = {}
-    for word in words:
-        name = word.replace(".", "_").upper()
+    for label in labels:
+        name = label.replace(".", "_")
         seen[name] = seen.get(name, 0) + 1
         yield name if seen[name] == 1 else f"{name} {seen[name]}"
+
+
+def _stored_value(name: str, usage: Usage) -> Value:
+    """A value of a COMPUTE, known from its format alone."""
+    return Value(exp.column(name), type_of(usage.kind), usage, whole=usage.kind is Kind.INTEGER)

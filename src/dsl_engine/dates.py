@@ -64,7 +64,7 @@ def parse_date(text: str, usage: Usage) -> date:
     text = text.strip()
     if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text):
         year, month, day = (int(part) for part in text.split("-"))
-        return _start(date(year, month, day), usage)
+        return start_of_period(date(year, month, day), usage)
 
     names = _PARTS.findall(usage.text)
     if period(usage) is None or "JUL" in usage.text:
@@ -92,7 +92,8 @@ def parse_date(text: str, usage: Usage) -> date:
     return date(year, values.get("M", 1), values.get("D", 1))
 
 
-def _start(value: date, usage: Usage) -> date:
+def start_of_period(value: date, usage: Usage) -> date:
+    """The first day of the month, quarter or year, for formats that show no more than that."""
     match period(usage):
         case "month":
             return value.replace(day=1)

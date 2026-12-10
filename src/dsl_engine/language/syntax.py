@@ -13,6 +13,14 @@ class Name:
 
 
 @dataclass(frozen=True)
+class Last:
+    """LAST name: the value on the line above."""
+
+    name: Name
+    line: int
+
+
+@dataclass(frozen=True)
 class Number:
     text: str
     line: int
@@ -102,6 +110,7 @@ class Conditional:
 
 Expression = (
     Name
+    | Last
     | Number
     | String
     | Arithmetic
@@ -155,10 +164,26 @@ class Item:
 
 
 @dataclass(frozen=True)
+class Computed:
+    """A column from COMPUTE, calculated on the finished lines of the report."""
+
+    definition: Definition
+    title: str | None = None
+    hidden: bool = False
+
+
+@dataclass(frozen=True)
+class Compute:
+    """COMPUTE and what follows it, which may include more fields to print or add up."""
+
+    items: tuple[Item | Computed, ...]
+
+
+@dataclass(frozen=True)
 class Verb:
     name: str
     """PRINT or SUM."""
-    items: tuple[Item, ...]
+    items: tuple[Item | Computed, ...]
     line: int
 
 

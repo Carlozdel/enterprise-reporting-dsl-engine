@@ -166,6 +166,13 @@ def test_run_says_so_when_a_report_breaks_off(
     assert "dsl: stopped at line 1; 0 of 2 requests completed" in error
 
 
+def test_sql_mentions_compute(catalog_copy: Path, tmp_path: Path, capsys: Capture) -> None:
+    text = "TABLE FILE STORE\nSUM SQ_FEET COMPUTE X = 1; Y = LAST X;\nEND\n"
+    assert run_text(catalog_copy, tmp_path, text, "--sql") == 0
+    output = capsys.readouterr().out
+    assert output.endswith(";\n-- COMPUTE, on the lines this returns: X, Y\n")
+
+
 def test_sql_stops_at_the_first_bad_request_too(
     catalog_copy: Path, tmp_path: Path, capsys: Capture
 ) -> None:

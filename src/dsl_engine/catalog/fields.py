@@ -7,14 +7,13 @@ from itertools import islice
 
 from sqlglot import exp
 
-from ..expressions import Compiler, Lookup, Type, Value, referenced, type_of
+from ..expressions import DEFAULT_USAGE, Compiler, Lookup, Value, referenced, type_of
 from ..formats import FormatError, Kind, Usage, parse_usage
 from ..language import LanguageError, parse_expression
 from ..language.parser import TOO_DEEP
 from ..language.syntax import Definition, Expression, Name
 from .model import Define, Field, Master, Segment
 
-_DEFAULT_USAGE = parse_usage("D12.2")
 _LARGEST = 20_000
 """SQL terms in one calculation. Each use of a virtual field repeats its whole calculation."""
 
@@ -84,7 +83,7 @@ class Fields:
         except LanguageError:
             self._defined[name] = None
             raise
-        self._defined[name] = Named(name, usage or _DEFAULT_USAGE, None, value)
+        self._defined[name] = Named(name, usage or DEFAULT_USAGE, None, value)
 
     def find(self, name: str, line: int) -> tuple[Segment, Field | Define]:
         """Look up FIELD or SEGMENT.FIELD."""
@@ -169,15 +168,10 @@ class Fields:
         try:
             compiler = Compiler(lookup, self.dialect, missing_is_zero=True)
             value = compiler.value(tree)
-            if usage is None and value.type is not Type.NUMBER:
-                example = "A20" if value.type is Type.TEXT else "YYMD"
-                raise LanguageError(
-                    tree.line, f"{owner} is {value.type}, so it needs a format, such as /{example}"
-                )
-            result = compiler.store(value, usage or _DEFAULT_USAGE, tree.line, owner)
+            result = compiler.store(value, usage, tree.line, owner)
             if missing:
                 # Missing only when every field it uses is missing; otherwise they count as 0.
-                used = [lookup(name) for name in referenced(tree)]
+                used = [lookup(name) for name in referenced(tree) if isinstance(name, Name)]
                 if used and all(value.nullable for value in used):
                     tests = [exp.Is(this=value.sql, expression=exp.Null()) for value in used]
                     sql = exp.Case().when(exp.and_(*tests), exp.Null()).else_(result.sql)

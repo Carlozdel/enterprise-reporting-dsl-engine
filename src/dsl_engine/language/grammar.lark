@@ -5,14 +5,18 @@
 start: (request | define_file)*
 
 define_file: _DEFINE _FILE (QNAME | STAR) (ADD | CLEAR)? definition* _END
-definition: QNAME FORMAT? (MISSING_ON | MISSING_OFF)? "=" condition ";"
+definition: QNAME FORMAT? _assignment
 
 request: _TABLE _FILE QNAME _phrase* _END
 
-_phrase: verb | by | where
+_phrase: verb | compute | by | where
 
-verb: VERB item (_AND? item)*
-item: (QNAME | STAR) FORMAT? title? NOPRINT?
+verb: VERB _entries
+    | VERB compute
+compute: COMPUTE _entries
+_entries: entry (_AND? entry)*
+entry: (QNAME | STAR) FORMAT? _assignment? title? NOPRINT?
+_assignment: (MISSING_ON | MISSING_OFF)? "=" condition ";"
 title: _AS STRING
 
 by: _BY (DIRECTION INTEGER?)? QNAME title? NOPRINT?
@@ -46,10 +50,11 @@ _product: multiply | _unary
 multiply: _product (STAR | SLASH) _unary
 _unary: minus | _atom
 minus: MINUS _unary
-_atom: name | _constant_atom | call | "(" condition ")"
+_atom: name | last | _constant_atom | call | "(" condition ")"
 call: QNAME "(" (condition ("," condition)*)? ")"
 
 name: QNAME
+last: _LAST QNAME
 _constant_atom: number | string
 _constant: _constant_atom | negative_number
 negative_number: MINUS (INTEGER | DECIMAL)
@@ -64,6 +69,7 @@ _FILE.2: /FILE(?![\w.])/i
 _END.2: /END(?![\w.])/i
 _BY.2: /BY(?![\w.])/i
 _WHERE.2: /WHERE(?![\w.])/i
+_LAST.2: /LAST(?![\w.])/i
 _AS.2: /AS(?![\w.])/i
 _AND.2: /AND(?![\w.])/i
 _OR.2: /OR(?![\w.])/i
@@ -73,6 +79,7 @@ _ELSE.2: /ELSE(?![\w.])/i
 _TO.2: /TO(?![\w.])/i
 _MISSING.2: /MISSING(?![\w.])/i
 VERB.2: /(PRINT|SUM)(?![\w.])/i
+COMPUTE.3: /(AND\s+)?COMPUTE(?![\w.])/i
 DIRECTION.2: /(HIGHEST|LOWEST)(?![\w.])/i
 NOPRINT.2: /NOPRINT(?![\w.])/i
 COMPARE.3: /(IS(-|\s+)NOT|IS|EQ|NE|GT|GE|LT|LE|CONTAINS|OMITS|LIKE)(?![\w.])/i

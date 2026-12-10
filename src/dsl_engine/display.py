@@ -8,9 +8,9 @@ from itertools import chain, islice
 from typing import Any
 
 from .dates import format_date, format_datetime
-from .execute import rounder
 from .formats import NUMERIC, Kind, Usage
 from .planner import Column
+from .rounding import rounder
 
 _MISSING = "."
 _SAMPLE = 1_000

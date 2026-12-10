@@ -18,7 +18,8 @@ Words may be in upper or lower case, and line breaks do not matter. `-*` starts 
 a file of the [catalog](catalog.md); real fields and virtual fields are used alike.
 
 Filtering, calculating, grouping and sorting all happen in the database, in one query. Rows from an
-API are first loaded into memory.
+API are first loaded into memory. Only `COMPUTE` is worked out by the engine, on the lines that come
+back.
 
 ## When something is wrong
 
@@ -109,30 +110,84 @@ A definition may reuse the name of an existing field: after `AMOUNT/P15.2 = AMOU
 the new value. The original is still there as `SALES.AMOUNT`, with its segment in front, and the master
 file's own calculations keep using it.
 
+## COMPUTE
+
+Adds columns that are calculated on the finished lines of the report, after `SUM` and `BY`. `DEFINE`
+works on each row before that. The difference matters for anything like a percentage: it has to be
+taken from the totals, not added up.
+
+```
+TABLE FILE SALES
+SUM AMOUNT MARGIN
+COMPUTE MARGIN_PCT/D6.2% = MARGIN / AMOUNT * 100; AS 'Margin,%'
+BY SALE_YEAR
+END
+```
+
+Each column is `NAME/FORMAT = expression;`, as in `DEFINE FILE`, with `AS` and `NOPRINT` after the `;`.
+Several can follow one `COMPUTE`. It may come before or after `BY`, and the columns appear in the order
+they are written.
+
+What a name means in a `COMPUTE`:
+
+| Name | With `SUM` | With `PRINT` |
+| --- | --- | --- |
+| A column from an earlier `COMPUTE` | Its value on this line | The same |
+| A field in `BY` | Its value on this line | The same |
+| Any other field | Its sum | Its value |
+| `AVE.AMOUNT`, `MAX.SALE_DATE`, ... | That aggregate | |
+
+The fields do not have to be in the report. Values are used with all their decimals, even if the report
+shows fewer. `WHERE` and `BY` cannot use a `COMPUTE`, because they come first.
+
+### LAST
+
+`LAST name` is the value on the line above, of any column, including the one being calculated:
+
+```
+TABLE FILE SALES
+SUM AMOUNT
+COMPUTE
+CHANGE/P15.2CM = AMOUNT - LAST AMOUNT;
+RUNNING/P17.2CM = LAST RUNNING + AMOUNT;
+YEAR_TO_DATE/P17.2CM = IF SALE_YEAR EQ LAST SALE_YEAR THEN LAST YEAR_TO_DATE + AMOUNT ELSE AMOUNT;
+BY SALE_YEAR
+BY SALE_MONTH
+END
+```
+
+The line above is the one printed above, so it depends on `BY`. `LAST` does not start again by itself
+when a `BY` value changes; test for it, as `YEAR_TO_DATE` does.
+
+On the first line there is nothing above: numbers count as 0, text as blank, and `LAST AMOUNT IS MISSING`
+is true. Without a test for that, `CHANGE` is the whole amount on the first line.
+
 ## Expressions
 
-`WHERE`, `DEFINE FILE` and the `DEFINE`s of a master file share the same expressions:
+`WHERE`, `COMPUTE`, `DEFINE FILE` and the `DEFINE`s of a master file share the same expressions:
 
 - `+ - * /` on numbers. Dividing by zero gives 0, and `5 / 2` is 2.5.
 - `|` joins text. `||` does too, dropping the blanks at the end of the first part.
 - `SHIP_DATE - ORDER_DATE` is a number of days. `SHIP_DATE + 7` is a date.
 - `IF condition THEN value ELSE value`, where a value may be another `IF`.
 
-The result of a `DEFINE` is fitted to its format. `I` formats drop the fraction, `P` formats round, `A`
+The result of a `DEFINE` or `COMPUTE` is fitted to its format. `I` formats drop the fraction, `P` formats round, `A`
 formats cut the text, and `YYM`, `YYQ` and `YY` turn a date into its month, quarter or year, ready to
 group by.
 
-In a `DEFINE`, missing numbers count as 0 and missing text as blank. With `MISSING ON`, the result is
+In a `DEFINE` or `COMPUTE`, missing numbers count as 0 and missing text as blank. With `MISSING ON`, the result is
 missing if all the fields it uses are. A calculation with a missing date is always missing.
 
 ## Differences from the classic language
 
 - Numbers too wide for their format are shown in full, not as asterisks.
 - `AVE.` of a whole-number field has two decimals.
+- `LAST` works only in `COMPUTE`, where lines have a fixed order. In a `DEFINE` the result would depend on
+  the order in which the database happens to read the rows.
 - `SUM` of a text field is an error, where the classic language shows the last value it read.
 
 ## Not supported yet
 
-`COMPUTE`, `ACROSS`, `WHERE TOTAL`, `ON TABLE HOLD`, `JOIN`, headings and subtotals,
+`ACROSS`, `WHERE TOTAL`, `ON TABLE HOLD`, `JOIN`, headings and subtotals,
 functions, several verbs in a request, fields from several segments, and Dialog Manager (`-SET`,
 `&variables`). The engine says so when it meets one.

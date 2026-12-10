@@ -1,0 +1,16 @@
+-* Month by month: the margin, the change since the month before, and the total of the year so far.
+-* Source: DuckDB.
+TABLE FILE SALES
+SUM AMOUNT MARGIN
+COMPUTE
+MARGIN_PCT/D6.2%   = MARGIN / AMOUNT * 100;                      AS 'Margin,%'
+CHANGE/P15.2CM     = IF LAST AMOUNT IS MISSING THEN 0
+                     ELSE AMOUNT - LAST AMOUNT;                  AS 'Change'
+CHANGE_PCT/D7.1%   = CHANGE / LAST AMOUNT * 100;                 AS 'Change,%'
+YEAR_TO_DATE/P17.2CM = IF SALE_YEAR EQ LAST SALE_YEAR
+                     THEN LAST YEAR_TO_DATE + AMOUNT
+                     ELSE AMOUNT;                                AS 'Year,to Date'
+BY SALE_YEAR
+BY SALE_MONTH
+WHERE SALE_YEAR GE 2024
+END

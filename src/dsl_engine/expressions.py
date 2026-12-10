@@ -18,7 +18,7 @@ from typing import cast
 from sqlglot import exp
 
 from .dates import format_date, parse_date, period
-from .formats import NUMERIC, Kind, Usage
+from .formats import NUMERIC, Kind, Usage, parse_usage
 from .language.parser import LanguageError
 from .language.syntax import (
     Arithmetic,
@@ -28,6 +28,7 @@ from .language.syntax import (
     Conditional,
     Expression,
     IsMissing,
+    Last,
     Logical,
     Name,
     Negative,
@@ -35,6 +36,13 @@ from .language.syntax import (
     Number,
     String,
 )
+
+DEFAULT_USAGE = parse_usage("D12.2")
+"""The format of a calculated number that was not given one."""
+
+NUDGE = 1.000000000000001
+"""In floating point 10.45 is really 10.449999999999999, and 4.35 * 100 is 434.99999999999994.
+Multiplying by this, a change in the 15th digit, makes them round and cut as written."""
 
 
 class Type(StrEnum):
@@ -84,12 +92,20 @@ _TEXT_ONLY = {"CONTAINS", "OMITS", "LIKE", "NOT LIKE"}
 
 
 class Compiler:
-    """Translates expressions for one database. `lookup` says what each name stands for."""
+    """Translates expressions for one database. `lookup` says what each name stands for, and `last`
+    what it stands for after LAST, where that is allowed."""
 
-    def __init__(self, lookup: Lookup, dialect: str, missing_is_zero: bool = False) -> None:
+    def __init__(
+        self,
+        lookup: Lookup,
+        dialect: str,
+        missing_is_zero: bool = False,
+        last: Lookup | None = None,
+    ) -> None:
         self._lookup = lookup
         self._dialect = dialect
         self._missing_is_zero = missing_is_zero
+        self._last = last
 
     def condition(self, node: Expression) -> Value:
         value = self._compile(node)
@@ -109,6 +125,13 @@ class Compiler:
         match node:
             case Name():
                 return self._name(node)
+            case Last():
+                if self._last is None:
+                    raise LanguageError(
+                        node.line,
+                        "LAST works only in COMPUTE; before that, rows have no fixed order",
+                    )
+                return self._last(node.name)
             case Number():
                 whole = node.text.lstrip("-").isdecimal()
                 exact = "E" not in node.text.upper()
@@ -309,25 +332,7 @@ class Compiler:
         )
 
     def _date_constant(self, left: Value, node: String | Number) -> Value:
-        text = node.value if isinstance(node, String) else node.text
-        if left.type is Type.DATETIME:
-            try:
-                moment = datetime.fromisoformat(text.replace("/", "-"))
-            except ValueError:
-                raise LanguageError(
-                    node.line, f"'{text}' is not a date-time; write it like '2024-12-31 18:30:00'"
-                ) from None
-            return Value(self.moment(moment), Type.DATETIME)
-        usage = left.usage
-        assert usage
-        try:
-            day = parse_date(text, usage)
-        except ValueError:
-            example = format_date(date(2024, 12, 31), usage)
-            raise LanguageError(
-                node.line, f"'{text}' is not a valid date here; write it like '{example}'"
-            ) from None
-        return Value(self.moment(day), Type.DATE, usage)
+        return Value(self.moment(read_moment(left, node)), left.type, left.usage)
 
     def moment(self, value: date | datetime) -> exp.Expr:
         """A date or date-time constant. SQLite keeps both as text."""
@@ -360,7 +365,7 @@ class Compiler:
 
     def _is_missing(self, node: IsMissing) -> Value:
         # The question is about the value itself, so nothing may stand in for it here.
-        operand = Compiler(self._lookup, self._dialect).value(node.operand)
+        operand = Compiler(self._lookup, self._dialect, last=self._last).value(node.operand)
         test: exp.Expr = exp.Is(this=_group(operand.sql), expression=exp.Null())
         return _condition(exp.Not(this=test) if node.negated else test, operand)
 
@@ -400,12 +405,19 @@ class Compiler:
 
     # --- results -----------------------------------------------------------------------------
 
-    def store(self, value: Value, usage: Usage, line: int, owner: str) -> Value:
-        """Fit a calculated value to the format it was declared with.
+    def store(self, value: Value, usage: Usage | None, line: int, owner: str) -> Value:
+        """Fit a calculated value to the format it was declared with. Numbers can do without one.
 
         Whole numbers lose their fraction, packed decimals are rounded, text is cut to its length,
         and YYM, YYQ and YY keep only the month, quarter or year.
         """
+        if usage is None:
+            if value.type is not Type.NUMBER:
+                example = "A20" if value.type is Type.TEXT else "YYMD"
+                raise LanguageError(
+                    line, f"{owner} is {value.type}, so it needs a format, such as /{example}"
+                )
+            usage = DEFAULT_USAGE
         wanted = type_of(usage.kind)
         if value.type is not wanted and not (value.type is Type.DATETIME and wanted is Type.DATE):
             raise LanguageError(
@@ -449,9 +461,7 @@ class Compiler:
         sqlite = self._dialect == "sqlite"
         sql = value.sql
         if not value.whole and (sqlite or value.places is None):
-            # In floating point 10.45 is really 10.449999999999999, and 4.35 * 100 is
-            # 434.99999999999994. A nudge in the 15th digit makes them round and cut as written.
-            sql = exp.Mul(this=_group(sql), expression=exp.Literal.number("1.000000000000001"))
+            sql = exp.Mul(this=_group(sql), expression=exp.Literal.number(str(NUDGE)))
         if usage.kind is Kind.INTEGER:
             # The others round when casting; SQLite already cuts.
             cut = sql if sqlite else exp.func("TRUNC", sql, dialect=self._dialect)
@@ -498,10 +508,30 @@ class Compiler:
         return call("DATE", sql, "start of month", months_back)
 
 
-def referenced(node: Expression) -> list[Name]:
+def read_moment(like: Value, node: String | Number) -> date | datetime:
+    """Read a constant that stands for a date or date-time, written the way `like` shows them."""
+    text = node.value if isinstance(node, String) else node.text
+    if like.type is Type.DATETIME:
+        try:
+            return datetime.fromisoformat(text.replace("/", "-"))
+        except ValueError:
+            raise LanguageError(
+                node.line, f"'{text}' is not a date-time; write it like '2024-12-31 18:30:00'"
+            ) from None
+    assert like.usage
+    try:
+        return parse_date(text, like.usage)
+    except ValueError:
+        example = format_date(date(2024, 12, 31), like.usage)
+        raise LanguageError(
+            node.line, f"'{text}' is not a valid date here; write it like '{example}'"
+        ) from None
+
+
+def referenced(node: Expression) -> list[Name | Last]:
     """The names whose values an expression uses, leaving out those it only tests for MISSING."""
     match node:
-        case Name():
+        case Name() | Last():
             return [node]
         case Number() | String() | Call() | IsMissing():
             return []
@@ -548,6 +578,8 @@ def _describe(node: Expression) -> str:
     match node:
         case Name():
             return node.text
+        case Last():
+            return f"LAST {node.name.text}"
         case Number():
             return node.text
         case String():

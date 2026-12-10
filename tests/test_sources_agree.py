@@ -123,7 +123,7 @@ def test_print_all(run: Run) -> None:
     assert rows[2][1] is rows[2][3] is rows[2][4] is None
 
 
-@pytest.mark.parametrize("place", ["master", "DEFINE FILE"])
+@pytest.mark.parametrize("place", ["master", "DEFINE FILE", "COMPUTE"])
 @pytest.mark.parametrize(
     ("definition", "expected"),
     [
@@ -195,6 +195,8 @@ def test_print_all(run: Run) -> None:
 def test_define(run: Run, definition: str, expected: list[Any], place: str) -> None:
     if place == "master":
         rows = run("PRINT X", defines=f"DEFINE {definition}; $")
+    elif place == "COMPUTE":
+        rows = run(f"PRINT COMPUTE {definition};")
     else:
         rows = run("PRINT X", before=f"DEFINE FILE THINGS {definition}; END")
     values = [row[0] for row in rows]
@@ -244,6 +246,128 @@ def test_define_file_can_replace_a_field(run: Run) -> None:
     # can also be reached through its segment.
     rows = run("PRINT PRICE THINGS.PRICE TWICE WHERE PRICE EQ 115", defines, before)
     assert rows == [(Decimal("115.00"), Decimal("10.50"), Decimal("21.00"))]
+
+
+CONDITIONS = [
+    "QTY GT 0",
+    "QTY NE 3 OR 0",
+    "QTY IS MISSING OR SCORE IS MISSING",
+    "SCORE EQ 0.1",
+    "PRICE - 3 - 0.33 EQ 0",
+    "ID + 0.5 EQ SCORE",
+    "ID IN (2, 4) AND QTY LT 0 OR WORD EQ 'it''s'",
+    "ID NOT BETWEEN 2 AND 4",
+    "NOT (ID EQ 1 OR ID GT 3)",
+    "WORD LIKE '_pp%'",
+    "WORD LIKE '50%' OR 'it%'",
+    "WORD NOT LIKE '%pp%'",
+    "WORD CONTAINS '%' OR 'le'",
+    "WORD OMITS 'pp'",
+    "WORD GT 'a'",
+    "DAY EQ '2024/02/29'",
+    "'2024-08-15' LE DAY",
+    "DAY_MONTH EQ '2024/02'",
+    "MOMENT GE '2024-08-15 00:00:00'",
+    "LATER GT DAY",
+    "NOT LATER GT DAY",
+    "LATER NE '2024-02-03'",
+    "LATER - DAY GE 1",
+    "DAY + 3 EQ LATER",
+]
+
+
+def test_conditions_mean_the_same_in_define_and_compute(run: Run) -> None:
+    """DEFINE is translated to SQL, and COMPUTE is worked out here."""
+    answers = [(f"C{n}/A1", f"IF {c} THEN 'Y' ELSE 'N'") for n, c in enumerate(CONDITIONS)]
+    before = "".join(f"{name} = {value}; " for name, value in answers)
+    names = " ".join(f"C{n}" for n in range(len(CONDITIONS)))
+    in_sql = run(f"PRINT {names}", before=f"DEFINE FILE THINGS {before} END")
+    in_python = [row[: len(CONDITIONS)] for row in run(f"PRINT COMPUTE {before}")]
+    for number, condition in enumerate(CONDITIONS):
+        columns = [[row[number] for row in rows] for rows in (in_sql, in_python)]
+        assert columns[0] == columns[1], condition
+        assert set(columns[0]) == {"Y", "N"}, condition  # otherwise it proves little
+
+
+def test_compute_works_on_the_totals(run: Run) -> None:
+    before = "DEFINE FILE THINGS SIZE/A5 = IF PRICE GE 10 THEN 'big' ELSE 'small'; END"
+    report = """
+    SUM PRICE
+    COMPUTE DOUBLE/P14.2 = PRICE * 2;
+    HALF/P14.2 = DOUBLE / 4; NOPRINT
+    LABEL/A8 = SIZE | '!';
+    EACH/D20.6 = AVE.PRICE;
+    LATEST/YYMD = MAX.DAY + 1;
+    BY SIZE
+    """
+    rows = [row[:7] for row in run(report, before=before)]
+    assert rows == [
+        (
+            "big", Decimal("100000010.49"), Decimal("200000020.98"), Decimal("50000005.25"),
+            "big!", pytest.approx(50000005.245), date(2024, 2, 1),
+        ),
+        (
+            "small", Decimal("10.58"), Decimal("21.16"), Decimal("5.29"),
+            "small!", pytest.approx(3.526667, abs=1e-6), date(2026, 1, 1),
+        ),
+    ]  # fmt: skip
+
+
+def test_compute_uses_values_before_they_are_rounded_for_display(run: Run) -> None:
+    # Both columns are shown without decimals, but their decimals still count.
+    [row] = run("SUM PRICE/P12.0 AVE.PRICE COMPUTE X/P14.2 = PRICE; Y/D20.4 = AVE.PRICE * 5;")
+    assert row[0] == Decimal("100000021")
+    assert row[2] == Decimal("100000021.07")
+    assert row[3] == pytest.approx(100000021.07)
+
+
+def test_last(run: Run) -> None:
+    report = """
+    PRINT PRICE
+    COMPUTE
+    NUMBER/I5 = LAST NUMBER + 1;
+    RUNNING/P14.2 = LAST RUNNING + PRICE;
+    CHANGE/P14.2 = PRICE - LAST PRICE;
+    BEFORE/A20 = LAST WORD;
+    DAYS/I9 = DAY - LAST DAY;
+    WHERE ID LE 4
+    """
+    rows = [row[:6] for row in run(report)]
+    assert rows == [
+        (Decimal("10.50"), 1, Decimal("10.50"), Decimal("10.50"), "", None),
+        (Decimal("0.00"), 2, Decimal("10.50"), Decimal("-10.50"), "Apple", 29),
+        (Decimal("7.25"), 3, Decimal("17.75"), Decimal("7.25"), "apple pie", 168),
+        (Decimal("3.33"), 4, Decimal("21.08"), Decimal("-3.92"), "", 503),
+    ]
+
+
+def test_last_follows_the_order_of_the_report(run: Run) -> None:
+    """A total that starts again in each year, with the newest first and only two years."""
+    before = "DEFINE FILE THINGS YEAR/YY = DAY; END"
+    report = """
+    PRINT ID
+    COMPUTE SO_FAR/I9 = IF YEAR EQ LAST YEAR THEN LAST SO_FAR + ID ELSE ID;
+    FIRST/A1 = IF LAST ID IS MISSING THEN 'Y' ELSE 'N';
+    BY HIGHEST 2 YEAR NOPRINT
+    """
+    rows = [row[1:4] for row in run(report, before=before)]
+    assert rows == [(4, 4, "Y"), (1, 1, "N"), (2, 3, "N"), (3, 6, "N")]
+
+
+def test_last_can_see_columns_further_down(run: Run) -> None:
+    rows = run("PRINT COMPUTE A/I9 = LAST B + 1; B/I9 = A * 2; WHERE ID LE 3")
+    assert [row[:2] for row in rows] == [(1, 2), (3, 6), (7, 14)]
+
+
+def test_nothing_but_compute(run: Run) -> None:
+    assert [row[0] for row in run("PRINT COMPUTE N/I5 = LAST N + 1;")] == [1, 2, 3, 4, 5]
+    assert [row[0] for row in run("SUM COMPUTE N/I5 = LAST N + 1;")] == [1]
+    assert run("SUM COMPUTE N/I5 = 1; WHERE ID GT 99") == []
+
+
+def test_last_with_missing_on(run: Run) -> None:
+    rows = run("PRINT COMPUTE A/I11 MISSING ON = LAST QTY; B/I11 MISSING ON = LAST QTY + ID;")
+    assert [row[:2] for row in rows] == [(None, 1), (3, 5), (0, 3), (None, 4), (-2, 3)]
 
 
 @pytest.mark.parametrize(

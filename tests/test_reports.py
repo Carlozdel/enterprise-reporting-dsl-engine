@@ -1,12 +1,14 @@
 """Whole reports against the sandbox, checked against totals worked out separately."""
 
 from collections import defaultdict
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from dsl_engine.calculate import CalculationError
 from dsl_engine.catalog import load_catalog
 from dsl_engine.cli import main
 from dsl_engine.execute import run_plan
@@ -19,6 +21,7 @@ from .conftest import CATALOG, TEST_SALES, plan_report, replace
 # By name, so that reports somebody is still working on do not count as failures.
 EXAMPLES = [
     "large_sales",
+    "monthly_trend",
     "orders_by_status",
     "sales_by_size",
     "sales_by_year",
@@ -156,6 +159,85 @@ def test_definitions_alone_are_not_a_report(
     report.write_text(A)
     assert main(["--catalog", str(CATALOG), "run", str(report)]) == 1
     assert "there is no TABLE FILE request" in capsys.readouterr().err
+
+
+def test_monthly_trend(live_catalog: Path) -> None:
+    """The calculations of reports/monthly_trend.fex, against the same thing in Python."""
+    amounts: dict[date, Decimal] = defaultdict(Decimal)
+    margins: dict[date, Decimal] = defaultdict(Decimal)
+    for _, sales in Company(TEST_SALES).order_batches():
+        for row in sales.to_pylist():
+            if row["sale_date"].year >= 2024:
+                month = row["sale_date"].replace(day=1)
+                amounts[month] += row["amount"]
+                margins[month] += row["amount"] - row["quantity"] * row["unit_cost"]
+
+    expected = []
+    before = None
+    for month in sorted(amounts):
+        amount = amounts[month]
+        change = amount - before if before is not None else Decimal(0)
+        so_far = sum(a for m, a in amounts.items() if m.year == month.year and m <= month)
+        expected.append(
+            (
+                month.replace(month=1),
+                month,
+                amount,
+                margins[month],
+                pytest.approx(float(margins[month] / amount * 100)),
+                change,
+                pytest.approx(float(change / before * 100) if before else 0),
+                so_far,
+            )
+        )
+        before = amount
+
+    text = (PROJECT / "reports" / "monthly_trend.fex").read_text()
+    [plan] = plan_report(text, load_catalog(live_catalog))
+    assert list(run_plan(plan)) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "SUM AMOUNT COMPUTE X = X + 1;",
+            "X has no value yet; LAST X is the one on the line",
+        ),
+        (
+            "SUM AMOUNT COMPUTE X = Y; Y = 1;",
+            "Y is calculated only further down; LAST Y would",
+        ),
+        ("SUM AMOUNT COMPUTE X = AMOUT; Y = X; Z = LAST X;", "AMOUT is not a field in SALES"),
+        ("SUM AMOUNT COMPUTE X/Q5 = 1; Y = X;", "COMPUTE X: USAGE Q5 is not a supported format"),
+        ("SUM AMOUNT COMPUTE X = CHANNEL; BY CHANNEL", "COMPUTE X is text, so it needs a format"),
+        (
+            "SUM AMOUNT COMPUTE X/A5 = CHANNEL;",
+            "cannot add up CHANNEL, which is text; use it in BY",
+        ),
+        ("SUM AMOUNT COMPUTE X/A5 = AMOUNT;", "COMPUTE X has format A5 (alphanumeric), but its"),
+        ("PRINT COMPUTE X = AVE.AMOUNT;", "AVE. needs SUM"),
+        ("COMPUTE X = 1;", "the request has no PRINT or SUM"),
+        ("SUM AMOUNT COMPUTE X = 1; BY X", "X comes from COMPUTE, which works on the finished"),
+        ("SUM AMOUNT COMPUTE X = 1; WHERE X GT 1", "X comes from COMPUTE, which works on the fin"),
+        ("PRINT AMOUNT WHERE LAST AMOUNT GT 1", "LAST works only in COMPUTE"),
+    ],
+)
+def test_mistakes_with_compute(body: str, message: str) -> None:
+    [error] = errors(f"TABLE FILE SALES {body} END")
+    assert message in error
+
+
+def test_last_is_not_for_define() -> None:
+    [error] = errors("DEFINE FILE SALES X = LAST AMOUNT; END TABLE FILE SALES SUM X END")
+    assert "LAST works only in COMPUTE" in error
+
+
+def test_a_result_that_grows_too_large(live_catalog: Path) -> None:
+    for kind in ("I9", "P15.2"):
+        report = f"TABLE FILE STORE PRINT COMPUTE X/{kind} = LAST X * LAST X + 3; END"
+        with pytest.raises(CalculationError, match="COMPUTE X: the result is too large"):
+            run(live_catalog, report)
 
 
 def test_two_databases_give_the_same_totals(live_catalog: Path) -> None:

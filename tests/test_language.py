@@ -8,11 +8,13 @@ from dsl_engine.language.syntax import (
     Between,
     By,
     Compare,
+    Computed,
     Conditional,
     DefineFile,
     Definition,
     IsMissing,
     Item,
+    Last,
     Logical,
     Name,
     Not,
@@ -93,6 +95,33 @@ def test_define_file() -> None:
         DefineFile("SALES", 7),
         DefineFile("*", 8),
     ]
+
+
+def test_compute() -> None:
+    [request] = parse_report(
+        "TABLE FILE S\n"
+        "SUM A AND COMPUTE X/D6.2% MISSING ON = A / LAST X; AS 'Share,%' NOPRINT\n"
+        "Y = 1; B/I5\n"
+        "BY C\n"
+        "COMPUTE Z/I5 = 2;\n"
+        "END"
+    )
+    assert isinstance(request, Request)
+    [verb] = request.verbs
+    share = Arithmetic("/", Name("A", 2), Last(Name("X", 2), 2), 2)
+    assert verb.items == (
+        Item("A", 2),
+        Computed(Definition("X", share, 2, format="D6.2%", missing=True), "Share,%", True),
+        Computed(Definition("Y", Number("1", 3), 3)),
+        Item("B", 3, format="I5"),
+        Computed(Definition("Z", Number("2", 5), 5, format="I5")),
+    )
+
+
+def test_compute_right_after_the_verb() -> None:
+    [request] = parse_report("TABLE FILE S PRINT COMPUTE X = 1; END")
+    assert isinstance(request, Request)
+    assert [type(item) for item in request.verbs[0].items] == [Computed]
 
 
 def test_add_and_clear_can_still_be_names() -> None:
@@ -202,7 +231,7 @@ def test_expression(source: str, expected: object) -> None:
         ("TABLE FILE S\nPRINT A\n", 2, "the request is not closed with END"),
         ("TABLE S\nPRINT A\nEND", 1, "unexpected 'S'; expected FILE"),
         ("SUM A\nEND", 1, "unexpected 'SUM'; expected TABLE FILE"),
-        ("TABLE FILE S\nPRNT A\nEND", 2, "unexpected 'PRNT'; expected PRINT, SUM, BY, WHERE or"),
+        ("TABLE FILE S\nPRNT A\nEND", 2, "unexpected 'PRNT'; expected PRINT, SUM, COMPUTE, BY"),
         ("TABLE FILE S\nPRINT\nEND", 3, "expected a name, but found END"),
         ("TABLE FILE S\nSUM A\nBY\nWHERE B EQ 1\nEND", 4, "expected a name, but found WHERE"),
         ("TABLE FILE S\nSUM A ACROSS B\nEND", 2, "ACROSS is not supported yet"),
@@ -217,6 +246,11 @@ def test_expression(source: str, expected: object) -> None:
         ("TABLE FILE S\nSUM A\nWHERE B FROM 1 AND 5\nEND", 3, "'AND'; expected TO, as in: FROM"),
         ("TABLE FILE S\nSUM A\nBY HIGHEST 0 B\nEND", 3, "must be 1 or more"),
         ("TABLE FILE S\nSUM A\nTABLE FILE S\nSUM A\nEND", 3, "found TABLE; is END missing before"),
+        ("TABLE FILE S\nSUM A\nX = 1;\nEND", 3, "write COMPUTE before X = ..."),
+        ("TABLE FILE S\nSUM A\nCOMPUTE X\nEND", 3, "COMPUTE X needs an expression"),
+        ("TABLE FILE S\nSUM A\nCOMPUTE X = 1\nBY B\nEND", 4, "expected ';' at the end of the"),
+        ("TABLE FILE S\nSUM A\nCOMPUTE * = 1;\nEND", 3, "* cannot be the name of a new field"),
+        ("TABLE FILE S\nSUM A\nCOMPUTE BY = 1;\nEND", 3, "expected a name, but found BY"),
         ("DEFINE FILE S\nA/I5 = 1;", 2, "DEFINE FILE is not closed with END"),
         ("DEFINE FILE S\nA/I5 = 1;\nTABLE FILE S", 3, "found TABLE; is END missing before it?"),
         ("DEFINE FILE S\nA/I5 = B\nC/I5 = 1;\nEND", 3, "'C'; expected ';' at the end of the def"),

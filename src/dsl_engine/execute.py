@@ -1,8 +1,7 @@
 """Runs a plan against its data source."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime
-from decimal import ROUND_HALF_UP, Context, Decimal
 from typing import Any
 
 import pyarrow as pa
@@ -10,10 +9,11 @@ import pyarrow as pa
 from .catalog.model import Field
 from .formats import Actual, Kind, Usage
 from .json_values import convert
-from .planner import Plan
+from .planner import Column, Plan
+from .rounding import rounder
 from .sources import Row, SourceError, fetch_all_records, query_arrow, run_query
 
-_ROOMY = Context(prec=60, rounding=ROUND_HALF_UP)
+Converter = Callable[[Any], Any]
 
 
 def run_plan(plan: Plan) -> Iterator[Row]:
@@ -25,28 +25,57 @@ def run_plan(plan: Plan) -> Iterator[Row]:
         rows = query_arrow(_load_records(plan), plan.table, plan.sql)
     else:
         rows = run_query(plan.connection, plan.sql)
-    all_columns = [(i, _converter(column.usage)) for i, column in enumerate(plan.columns)]
-    converters = [(i, convert_value) for i, convert_value in all_columns if convert_value]
+    yield from _calculated(plan, rows) if plan.calculations else _converted(plan, rows)
+
+
+def _converted(plan: Plan, rows: Iterator[Row]) -> Iterator[Row]:
+    converters = _converters(plan.columns)
     for row in rows:
         line = list(row)
-        for i, convert_value in converters:
-            if line[i] is not None:
-                line[i] = convert_value(line[i])
+        _convert(line, converters)
         yield tuple(line)
 
 
-def rounder(places: int) -> Callable[[Any], Decimal]:
-    """A function that rounds any number to a Decimal, halves away from zero."""
-    step = Decimal(1).scaleb(-places)
-    quantize = _ROOMY.quantize
+def _calculated(plan: Plan, rows: Iterator[Row]) -> Iterator[Row]:
+    """Fit the columns of the query and those of COMPUTE together."""
+    calculations = plan.calculations
+    computed = {calculation.position for calculation in calculations}
+    places = [i for i in range(len(plan.columns)) if i not in computed]
+    # An average is rounded to its format only after it has been used.
+    averages = [i for i in places if plan.columns[i].average]
+    first = [(i, f) for i, f in _converters(plan.columns) if i in places and i not in averages]
+    first += [(i, float) for i in averages]
+    last = [(i, f) for i, f in _converters(plan.columns) if i in averages]
 
-    def round_off(value: Any) -> Decimal:
-        return quantize(value if isinstance(value, Decimal) else Decimal(str(value)), step)
+    above: list[Any] | None = None
+    for row in rows:
+        line: list[Any] = [None] * len(plan.columns)
+        for place, value in zip(places, row, strict=True):
+            line[place] = value
+        _convert(line, first)
+        for calculation in calculations:
+            line[calculation.position] = calculation.run(line, above)
+        above = line
+        finished = line.copy()
+        _convert(finished, last)
+        yield tuple(finished)
 
-    return round_off
+
+def _converters(columns: Sequence[Column]) -> list[tuple[int, Converter]]:
+    return [(i, f) for i, column in enumerate(columns) if (f := _converter(column.usage))]
 
 
-def _converter(usage: Usage) -> Callable[[Any], Any] | None:
+def _convert(line: list[Any], converters: list[tuple[int, Converter]]) -> None:
+    for i, convert_value in converters:
+        if line[i] is not None:
+            line[i] = convert_value(line[i])
+
+
+def _converter(usage: Usage) -> Converter | None:
+    if usage.kind is Kind.INTEGER:
+        return _to_integer
+    if usage.kind in (Kind.FLOAT, Kind.DOUBLE):
+        return float
     if usage.kind is Kind.PACKED:
         return rounder(usage.decimals)
     if usage.kind is Kind.DATE:
@@ -54,6 +83,13 @@ def _converter(usage: Usage) -> Callable[[Any], Any] | None:
     if usage.kind is Kind.DATETIME:
         return lambda value: datetime.fromisoformat(value) if isinstance(value, str) else value
     return None
+
+
+def _to_integer(value: Any) -> Any:
+    """PostgreSQL adds up integers as decimals."""
+    if isinstance(value, int):
+        return value
+    return int(value) if value == value // 1 else value
 
 
 def _to_date(value: Any) -> Any:

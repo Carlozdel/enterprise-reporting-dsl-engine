@@ -1,6 +1,7 @@
 """Turns the text of a report, or of one expression, into the parts defined in syntax.py."""
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -13,12 +14,15 @@ from .syntax import (
     By,
     Call,
     Compare,
+    Compute,
+    Computed,
     Conditional,
     DefineFile,
     Definition,
     Expression,
     IsMissing,
     Item,
+    Last,
     Logical,
     Name,
     Negative,
@@ -33,11 +37,12 @@ from .syntax import (
 
 # Part of the standard language, and planned, but not understood yet.
 _NOT_YET = frozenset(
-    "ACROSS COMPUTE COUNT FOOTING HEADING JOIN LIST ON RANKED SUBFOOT SUBHEAD TOTAL".split()
+    "ACROSS COUNT FOOTING HEADING JOIN LIST ON RANKED SUBFOOT SUBHEAD TOTAL".split()
 )
 RESERVED = _NOT_YET | frozenset(
-    "AND AS BETWEEN BY CONTAINS DEFINE ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LE LIKE LOWEST"
-    " LT MISSING NE NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO WHERE".split()
+    "AND AS BETWEEN BY COMPUTE CONTAINS DEFINE ELSE END EQ FILE FROM GE GT HIGHEST IF IN IS LAST LE"
+    " LIKE LOWEST LT MISSING NE NOPRINT NOT OMITS OR PRINT RECORDLIMIT SUM TABLE THEN TO"
+    " WHERE".split()
 )
 """Words that cannot be field names."""
 
@@ -79,7 +84,9 @@ def _check_name(token: Token) -> Token:
     """Called for each word that is about to be taken as a name."""
     word = token.upper()
     if word in _NOT_YET:
-        raise LanguageError(token.line or 1, f"{word} is not supported yet")
+        raise LanguageError(
+            token.line or 1, f"{word} is not supported yet, and cannot be used as a name"
+        )
     if word in RESERVED and word != "RECORDLIMIT":
         hint = "; is END missing before it?" if word in ("TABLE", "DEFINE") else ""
         raise LanguageError(token.line or 1, f"expected a name, but found {word}{hint}")
@@ -138,7 +145,7 @@ def _expected(error: UnexpectedInput) -> str:
         return "TABLE FILE or DEFINE FILE"
     if allowed == {"_FILE"}:
         return "FILE"
-    if "EQUAL" in allowed:
+    if "EQUAL" in allowed and "_END" not in allowed:
         return "=, as in: NAME/FORMAT = expression;"
     if "SEMICOLON" in allowed and "_END" not in allowed:
         return "';' at the end of the definition before it"
@@ -149,7 +156,7 @@ def _expected(error: UnexpectedInput) -> str:
     if "_AND" in allowed and not allowed & {"_OR", "_END"}:
         return "AND, as in: BETWEEN 1 AND 5"
     if "_END" in allowed and "QNAME" not in allowed and "COMPARE" not in allowed:
-        return "PRINT, SUM, BY, WHERE or END"
+        return "PRINT, SUM, COMPUTE, BY, WHERE or END"
     return ""
 
 
@@ -171,6 +178,9 @@ class _Builder(Transformer[Token, Any]):
         return DefineFile(file.upper(), file.line, definitions, add="ADD" in options)
 
     def definition(self, parts: list[Any]) -> Definition:
+        return self._definition(parts)
+
+    def _definition(self, parts: list[Any]) -> Definition:
         name, *options, expression = parts
         if "." in name or name.upper() in RESERVED:
             raise LanguageError(name.line, f"{name.upper()} cannot be the name of a new field")
@@ -185,26 +195,51 @@ class _Builder(Transformer[Token, Any]):
 
     def request(self, parts: list[Any]) -> Request:
         file, *phrases = parts
+        verbs = [p for p in phrases if isinstance(p, Verb)]
+        for compute in (p for p in phrases if isinstance(p, Compute)):
+            if verbs:
+                verbs[-1] = replace(verbs[-1], items=verbs[-1].items + compute.items)
         return Request(
             file.upper(),
             file.line,
-            verbs=tuple(p for p in phrases if isinstance(p, Verb)),
+            verbs=tuple(verbs),
             sorts=tuple(p for p in phrases if isinstance(p, By)),
             filters=tuple(p for p in phrases if isinstance(p, Where)),
         )
 
     def verb(self, parts: list[Any]) -> Verb:
         word, *items = parts
+        if isinstance(items[0], Compute):
+            return Verb(word.upper(), items[0].items, word.line)
+        for item in items:
+            if isinstance(item, Computed):
+                name = item.definition.name
+                raise LanguageError(item.definition.line, f"write COMPUTE before {name} = ...")
         return Verb(word.upper(), tuple(items), word.line)
 
-    def item(self, parts: list[Any]) -> Item:
-        options = {p.type: str(p) for p in parts[1:]}
+    def compute(self, parts: list[Any]) -> Compute:
+        first = parts[1]
+        if isinstance(first, Item):
+            raise LanguageError(
+                first.line, f"COMPUTE {first.name} needs an expression: {first.name}/FORMAT = ...;"
+            )
+        return Compute(tuple(parts[1:]))
+
+    def entry(self, parts: list[Any]) -> Item | Computed:
+        name = parts[0]
+        options = {part.type: str(part) for part in parts[1:] if isinstance(part, Token)}
+        title, hidden = options.get("TITLE"), "NOPRINT" in options
+        for position, part in enumerate(parts):
+            if not isinstance(part, Token):  # the expression after "="
+                if name == "*":
+                    raise LanguageError(name.line, "* cannot be the name of a new field")
+                return Computed(self._definition(parts[: position + 1]), title, hidden)
         return Item(
-            parts[0].upper(),
-            parts[0].line,
+            name.upper(),
+            name.line,
             format=options["FORMAT"][1:].strip() if "FORMAT" in options else None,
-            title=options.get("TITLE"),
-            hidden="NOPRINT" in options,
+            title=title,
+            hidden=hidden,
         )
 
     def title(self, parts: list[Token]) -> Token:
@@ -300,6 +335,10 @@ class _Builder(Transformer[Token, Any]):
 
     def name(self, parts: list[Token]) -> Name:
         return Name(parts[0].upper(), parts[0].line or 1)
+
+    def last(self, parts: list[Token]) -> Last:
+        line = parts[0].line or 1
+        return Last(Name(parts[0].upper(), line), line)
 
     def number(self, parts: list[Token]) -> Number:
         return Number(str(parts[0]), parts[0].line or 1)
