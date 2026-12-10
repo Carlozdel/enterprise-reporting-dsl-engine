@@ -1,0 +1,25 @@
+# The connections that access files (.acx) refer to with CONNECTION=.
+# File paths are relative to this file. Do not put passwords here.
+#
+# These point at the local demo sources. Start them with: uv run python -m sandbox up
+
+[DUCK_DW]
+type = "duckdb"
+path = "../.sandbox/warehouse.duckdb"
+
+[PG_CRM]
+type = "postgres"
+host = "127.0.0.1"
+port = 25432
+dbname = "crm"
+user = "report_reader"
+passfile = "../.sandbox/pgpass"
+
+[SQLITE_OPS]
+type = "sqlite"
+path = "../.sandbox/operations.sqlite"
+
+[VENDOR_API]
+type = "rest"
+base_url = "http://127.0.0.1:28080/v1"
+records = "data"    # the JSON key that holds the list of rows

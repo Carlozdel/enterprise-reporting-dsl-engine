@@ -10,6 +10,30 @@ A metadata-driven reporting domain-specific language (DSL) compiler, logical que
 4. **Chained Hold Pipeline (`ON TABLE HOLD`):** Materializes intermediate result sets and dynamically synthesizes their `.mas` metadata descriptors for downstream report stages and multi-source `JOIN`s.
 5. **Dialog Manager & Batch Control Flow:** Evaluates `&` / `&&` variables, `-SET`, conditional `-IF ... -GOTO` branching, and `-REPEAT` loops prior to query compilation.
 
+## Catalog
+
+The files in `catalog/` describe a fake company whose data lives in four different places:
+
+| File | Source | Contents |
+| --- | --- | --- |
+| `sales` | DuckDB | 20,000 sales from 2023 to 2025 |
+| `customers`, `store` | PostgreSQL | 500 customers, 12 stores |
+| `products`, `stock` | SQLite | 80 products, stock per store and product |
+| `vendors` | REST API | 15 vendors |
+
+Inspect it with the `dsl` command:
+
+```bash
+uv run dsl list                   # every .mas and .acx file, with its status
+uv run dsl show sales             # the fields of one file
+uv run dsl check                  # every problem in the files
+uv run python -m sandbox up       # start the four demo sources and fill them
+uv run dsl check --live           # also compare the files with the real tables and API
+uv run python -m sandbox down     # stop the demo sources
+```
+
+The supported syntax is described in [docs/catalog.md](docs/catalog.md).
+
 ## Development Setup
 
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
@@ -19,10 +43,11 @@ uv sync --extra dev      # create .venv with the locked versions
 uv run pytest            # run the tests
 uv run ruff check .      # lint
 uv run ruff format .     # format
-uv run mypy              # type-check src/
+uv run mypy              # type-check src/ and sandbox/
 ```
 
 Without uv: `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 
-Tests that need PostgreSQL start a private, temporary server and delete it afterwards. They only
-need the PostgreSQL server binaries installed, and are skipped if those are missing.
+The demo sources and the tests run their own private PostgreSQL server, so they need the PostgreSQL
+server programs installed but never touch an existing server. Tests that need it are skipped if the
+programs are missing.

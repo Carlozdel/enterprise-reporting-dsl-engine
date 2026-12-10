@@ -1,57 +1,54 @@
 """Shared test fixtures."""
 
-import glob
-import os
 import shutil
-import subprocess
-import tempfile
+import socket
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from sandbox.company import PROJECT, Sandbox
+from sandbox.postgres import find_binaries
 
-def _postgres_bin() -> Path | None:
-    """Directory holding initdb and pg_ctl. Debian/Ubuntu keep it off PATH."""
-    if found := shutil.which("initdb"):
-        return Path(found).resolve().parent
-    candidates = glob.glob("/usr/lib/postgresql/*/bin/initdb")
-    if not candidates:
-        return None
-    return max((Path(c).parent for c in candidates), key=lambda p: float(p.parent.name))
+CATALOG = PROJECT / "catalog"
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
 
 
 @pytest.fixture(scope="session")
-def postgres_dsn() -> Iterator[str]:
-    """Connection string for a throwaway PostgreSQL server.
-
-    It listens only on a Unix socket in its own temp directory, so it cannot clash with, or
-    touch, any PostgreSQL already running on the machine.
-    """
-    bin_dir = _postgres_bin()
-    if bin_dir is None:
-        pytest.skip("PostgreSQL server binaries not found")
-
-    # Not tmp_path: Unix socket paths are limited to about 100 characters.
-    root = Path(tempfile.mkdtemp(prefix="dslpg"))
-    data, log = root / "data", root / "server.log"
-    env = {**os.environ, "LC_ALL": "C"}
-    pg_ctl = [str(bin_dir / "pg_ctl"), "-D", str(data), "-w"]
+def sandbox(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sandbox]:
+    """The fake company, on its own ports and files, so a running demo is never touched."""
+    if find_binaries() is None:
+        pytest.skip("PostgreSQL server programs not found")
+    company = Sandbox(tmp_path_factory.mktemp("sandbox"), _free_port(), _free_port())
     try:
-        subprocess.run(
-            [bin_dir / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"],
-            check=True,
-            env=env,
-            stdout=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            [*pg_ctl, "-l", str(log), "-o", f"-k {root} -c listen_addresses=''", "start"],
-            check=True,
-            env=env,
-            stdout=subprocess.DEVNULL,
-        )
-        yield f"host={root} user=postgres dbname=postgres"
+        company.up()
+        yield company
     finally:
-        if (data / "postmaster.pid").exists():
-            subprocess.run([*pg_ctl, "-m", "immediate", "stop"], stdout=subprocess.DEVNULL)
-        shutil.rmtree(root, ignore_errors=True)
+        company.down()
+
+
+@pytest.fixture
+def catalog_copy(tmp_path: Path) -> Path:
+    """A copy of the project's catalog that a test may damage."""
+    return Path(shutil.copytree(CATALOG, tmp_path / "catalog"))
+
+
+@pytest.fixture
+def live_catalog(catalog_copy: Path, sandbox: Sandbox) -> Path:
+    """The same, with its connections pointing at the test sandbox."""
+    replace(catalog_copy / "connections.toml", "../.sandbox", str(sandbox.root))
+    replace(catalog_copy / "connections.toml", "25432", str(sandbox.postgres_port))
+    replace(catalog_copy / "connections.toml", "28080", str(sandbox.api_port))
+    return catalog_copy
+
+
+def replace(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert old in text, f"{old!r} is not in {path.name}"
+    path.write_text(text.replace(old, new), encoding="utf-8")

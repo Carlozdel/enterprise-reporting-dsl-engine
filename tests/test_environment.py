@@ -15,6 +15,8 @@ import sqlglot
 from lark import Lark
 from pytest_httpserver import HTTPServer
 
+from sandbox.company import Sandbox
+
 
 def test_lark_parses_a_report_request() -> None:
     grammar = r"""
@@ -44,7 +46,7 @@ def test_sqlglot_sql_runs_on_each_dialect(dialect: str, request: pytest.FixtureR
     elif dialect == "sqlite":
         conn = sqlite3.connect(":memory:")
     else:
-        conn = psycopg.connect(request.getfixturevalue("postgres_dsn"))
+        conn = request.getfixturevalue("sandbox").postgres.connect()
     try:
         for statement in setup:
             conn.execute(statement)
@@ -53,13 +55,13 @@ def test_sqlglot_sql_runs_on_each_dialect(dialect: str, request: pytest.FixtureR
         conn.close()  # uncommitted, so nothing is left behind in PostgreSQL
 
 
-def test_join_across_postgres_sqlite_and_api(postgres_dsn: str, httpserver: HTTPServer) -> None:
+def test_join_across_postgres_sqlite_and_api(sandbox: Sandbox, httpserver: HTTPServer) -> None:
     """Rows from three separate sources meet in DuckDB, loaded through Arrow.
 
     DuckDB's own SQLite/PostgreSQL extensions are deliberately not used: they are downloaded at
     run time, which fails on machines without access to extensions.duckdb.org.
     """
-    with psycopg.connect(postgres_dsn) as pg:
+    with sandbox.postgres.connect() as pg:
         orders = pg.execute(
             "SELECT * FROM (VALUES (1, 'A', 10.50), (2, 'B', 4.25), (1, 'B', 2.00))"
             " AS orders (customer_id, product, amount)"

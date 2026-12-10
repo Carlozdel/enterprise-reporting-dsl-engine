@@ -1,0 +1,12 @@
+$ Comes from a REST API, so ALIAS is the name of the key in each JSON record.
+FILENAME=VENDORS, SUFFIX=REST, REMARKS='Vendors', $
+SEGNAME=VENDORS, SEGTYPE=S0, $
+  FIELDNAME=VENDOR_ID,   ALIAS=vendor_id,     USAGE=I4,     ACTUAL=I4,     TITLE='Vendor,ID', $
+  FIELDNAME=VENDOR_NAME, ALIAS=vendor_name,   USAGE=A60,    ACTUAL=A60V,   TITLE='Vendor', $
+  FIELDNAME=COUNTRY,     ALIAS=country,       USAGE=A2,     ACTUAL=A2,     TITLE='Country', $
+  FIELDNAME=CONTACT,     ALIAS=contact_email, USAGE=A80,    ACTUAL=A80V,   MISSING=ON,
+    TITLE='Contact', $
+  FIELDNAME=LEAD_DAYS,   ALIAS=lead_days,     USAGE=I4,     ACTUAL=I4,     TITLE='Lead,Days', $
+  FIELDNAME=RATING,      ALIAS=rating,        USAGE=D4.1,   ACTUAL=D8,     MISSING=ON,
+    TITLE='Rating', DESCRIPTION='1.0 to 5.0; missing for new vendors', $
+  FIELDNAME=UPDATED_AT,  ALIAS=updated_at,    USAGE=HYYMDS, ACTUAL=HYYMDS, TITLE='Last,Updated', $

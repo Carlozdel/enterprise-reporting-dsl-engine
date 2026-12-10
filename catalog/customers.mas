@@ -1,0 +1,12 @@
+FILENAME=CUSTOMERS, SUFFIX=POSTGRES, REMARKS='Customers', $
+SEGNAME=CUSTOMERS, SEGTYPE=S0, $
+  FIELDNAME=CUST_ID,      ALIAS=cust_id,      USAGE=I6,      ACTUAL=I4,   TITLE='Customer,ID', $
+  FIELDNAME=CUST_NAME,    ALIAS=cust_name,    USAGE=A60,     ACTUAL=A60V, TITLE='Customer', $
+  FIELDNAME=CUST_TYPE,    ALIAS=cust_type,    USAGE=A10,     ACTUAL=A10V, TITLE='Type',
+    DESCRIPTION='RETAIL or BUSINESS', $
+  FIELDNAME=EMAIL,        ALIAS=email,        USAGE=A80,     ACTUAL=A80V, MISSING=ON, TITLE='Email', $
+  FIELDNAME=CITY,         ALIAS=city,         USAGE=A40,     ACTUAL=A40V, TITLE='City', $
+  FIELDNAME=STATE,        ALIAS=state,        USAGE=A2,      ACTUAL=A2,   TITLE='State', $
+  FIELDNAME=JOIN_DATE,    ALIAS=join_date,    USAGE=YYMD,    ACTUAL=DATE, TITLE='Customer,Since', $
+  FIELDNAME=CREDIT_LIMIT, ALIAS=credit_limit, USAGE=P12.2CM, ACTUAL=P6,   MISSING=ON,
+    TITLE='Credit,Limit', DESCRIPTION='Business customers only', $

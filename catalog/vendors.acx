@@ -1,0 +1,2 @@
+$ TABLENAME is the resource, added to the connection's base_url: .../v1/vendors
+SEGNAME=VENDORS, TABLENAME=vendors, CONNECTION=VENDOR_API, KEYS=VENDOR_ID, $

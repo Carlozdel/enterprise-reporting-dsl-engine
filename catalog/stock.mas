@@ -1,0 +1,10 @@
+FILENAME=STOCK, SUFFIX=SQLITE, REMARKS='Stock on hand, per store and product', $
+SEGNAME=STOCK, SEGTYPE=S0, $
+  FIELDNAME=STORE_ID,      ALIAS=store_id,      USAGE=I4,   ACTUAL=I4,   TITLE='Store,ID', $
+  FIELDNAME=PROD_ID,       ALIAS=prod_id,       USAGE=I6,   ACTUAL=I4,   TITLE='Product,ID', $
+  FIELDNAME=QTY_ON_HAND,   ALIAS=qty_on_hand,   USAGE=I7C,  ACTUAL=I4,   TITLE='On,Hand', $
+  FIELDNAME=REORDER_LEVEL, ALIAS=reorder_level, USAGE=I7C,  ACTUAL=I4,   TITLE='Reorder,Level', $
+  FIELDNAME=LAST_COUNT,    ALIAS=last_count,    USAGE=YYMD, ACTUAL=DATE, MISSING=ON,
+    TITLE='Last,Counted', DESCRIPTION='Missing if never counted by hand', $
+  DEFINE REORDER_FLAG/A1 = IF QTY_ON_HAND LE REORDER_LEVEL THEN 'Y' ELSE 'N';
+    TITLE='Reorder?', $
